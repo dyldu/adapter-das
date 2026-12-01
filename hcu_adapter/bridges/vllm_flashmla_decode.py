@@ -89,12 +89,18 @@ def _refuse(reason, error=None):
     raise FlashMLADecodeCompatibilityError(_failure) from error
 
 
-def _require_signature(fn, names, defaults=None, integer_return=False):
+def _require_signature(fn, names, defaults=None, integer_return=False, *,
+                       allow_optional_tail=False):
     signature = inspect.signature(fn)
     params = tuple(signature.parameters.values())
-    if (tuple(p.name for p in params) != names
+    prefix, tail = params[:len(names)], params[len(names):]
+    if (tuple(p.name for p in prefix) != names
             or any(p.kind != inspect.Parameter.POSITIONAL_OR_KEYWORD
-                or p.default != (defaults or {}).get(p.name, inspect.Parameter.empty) for p in params)
+                or p.default != (defaults or {}).get(p.name, inspect.Parameter.empty) for p in prefix)
+            or (tail and (not allow_optional_tail
+                or any(p.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                      inspect.Parameter.KEYWORD_ONLY)
+                       or p.default is inspect.Parameter.empty for p in tail)))
             or (integer_return and signature.return_annotation not in (int, 'int'))):
         raise FlashMLADecodeCompatibilityError('FlashMLA decode ABI changed: ' + fn.__name__)
 
@@ -132,7 +138,10 @@ def _native_provider():
         'extra_indices_in_kvcache', 'topk_length', 'extra_topk_length'),
         dict(num_splits=None, softmax_scale=None, causal=False, is_fp8_kvcache=False,
              indices=None, attn_sink=None, extra_k_cache=None,
-             extra_indices_in_kvcache=None, topk_length=None, extra_topk_length=None))
+             extra_indices_in_kvcache=None, topk_length=None, extra_topk_length=None),
+        # New vendor formats append optional arguments. The packed FP8 call
+        # keeps the original arguments; Core's own entry points stay exact.
+        allow_optional_tail=True)
     kinds = tuple(p.kind for p in inspect.signature(factory).parameters.values())
     if kinds != (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
         raise FlashMLADecodeCompatibilityError('native get_mla_metadata ABI changed')

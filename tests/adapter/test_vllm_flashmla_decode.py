@@ -111,11 +111,21 @@ def test_kill_vetoes_before_import(setup, monkeypatch, choice):
     assert registry.get(bridge.OP) is None
 
 
-def test_native_preserves_original_and_method(setup, monkeypatch):
+@pytest.mark.parametrize('tail', ['',
+    ', v_cache=None, q_scale=None, k_scale=None, v_scale=None, p_scale=None, '
+    'kv_block_indexes=None, block_size=128, qo_offset=None',
+    ', *, optional_format=None'])
+@pytest.mark.parametrize('mode', ['default', 'native'])
+def test_native_preserves_original_and_method(setup, monkeypatch, tail, mode):
     bridge, target, vendor, _ = setup
+    vendor.flash_mla_with_kvcache = build_module(PROVIDER_SOURCE.replace(
+        'extra_topk_length=None):', 'extra_topk_length=None' + tail + '):')
+    ).flash_mla_with_kvcache
     original = target.rocm_sparse_attn_decode
     method = target.DeepseekV41ROCMAiterMLAAttention._forward_decode
-    monkeypatch.setenv(bridge.MODE_VARIABLE, 'native')
+    if mode == 'native':
+        monkeypatch.setenv(bridge.MODE_VARIABLE, mode)
+    assert bridge.selected_mode() == 'native'
     from hcu_adapter.kernels import mla_sparse_decode_dtk
     seen = []
     monkeypatch.setattr(mla_sparse_decode_dtk, 'try_decode',
@@ -143,6 +153,40 @@ def test_native_preserves_original_and_method(setup, monkeypatch):
     assert seen[0]['epilogue'] is target.rocm_inverse_rope_mxfp8_rows
 
 
+@pytest.mark.parametrize('change', ['required_tail', 'varargs', 'kwargs',
+                                  'name', 'default', 'keyword_only', 'missing'])
+def test_vendor_incompatible_signature_keeps_default_stock(setup, monkeypatch, change):
+    bridge, target, vendor, _ = setup
+    source = PROVIDER_SOURCE
+    if change == 'required_tail':
+        source = source.replace('extra_topk_length=None):',
+                                'extra_topk_length=None, *, required_format):')
+    if change == 'varargs':
+        source = source.replace('extra_topk_length=None):', 'extra_topk_length=None, *args):')
+    if change == 'kwargs':
+        source = source.replace('extra_topk_length=None):', 'extra_topk_length=None, **kwargs):')
+    if change == 'name':
+        source = source.replace('extra_topk_length=None', 'other_length=None')
+    if change == 'default':
+        source = source.replace('causal=False', 'causal=True')
+    if change == 'keyword_only':
+        source = source.replace('tile_scheduler_metadata, num_splits=None',
+                                'tile_scheduler_metadata, *, num_splits=None')
+    if change == 'missing':
+        source = source.replace(',\n        extra_topk_length=None', '')
+    vendor.flash_mla_with_kvcache = build_module(source).flash_mla_with_kvcache
+    original = target.rocm_sparse_attn_decode
+    with pytest.raises(bridge.FlashMLADecodeCompatibilityError, match='ABI changed'):
+        bridge._native_provider()
+    assert bridge.selected_mode() == 'stock'
+    assert bridge.install() is False
+    monkeypatch.setenv(bridge.MODE_VARIABLE, 'native')
+    with pytest.raises(bridge.FlashMLADecodeCompatibilityError):
+        bridge.install()
+    assert target.rocm_sparse_attn_decode is original
+    assert registry.get(bridge.OP) is None
+
+
 @pytest.mark.parametrize('value', [0, 7])
 def test_selected_rotation_is_returned_without_fallback(setup, monkeypatch, value):
     bridge, target, _, _ = setup
@@ -156,7 +200,7 @@ def test_selected_rotation_is_returned_without_fallback(setup, monkeypatch, valu
         None, None, None, None, None, False, None) == value
 
 
-@pytest.mark.parametrize('kind', ['target_missing', 'target_default', 'target_kwonly',
+@pytest.mark.parametrize('kind', ['target_missing', 'target_default', 'target_kwonly', 'target_extra',
                                   'target_return', 'method_missing', 'method_return',
                                   'epilogue', 'wrapped', 'callsite'])
 def test_abi_drift_rejected_before_publication(setup, monkeypatch, kind):
@@ -172,6 +216,9 @@ def test_abi_drift_rejected_before_publication(setup, monkeypatch, kind):
             source = source.replace('adaptive_splits=False', 'adaptive_splits=None')
         if kind == 'target_kwonly':
             source = source.replace('output_mxfp8=None) -> int', '*, output_mxfp8=None) -> int')
+        if kind == 'target_extra':
+            source = source.replace('output_mxfp8=None) -> int',
+                                    'output_mxfp8=None, optional_format=None) -> int')
         if kind == 'target_return':
             source = source.replace('output_mxfp8=None) -> int:', 'output_mxfp8=None):')
         if kind == 'wrapped':
@@ -210,7 +257,7 @@ def test_abi_drift_rejected_before_publication(setup, monkeypatch, kind):
         bridge.install()
     assert registry.get(bridge.OP) is None
     # epilogue/callsite drift leaves the global itself intact; the others replace it.
-    if kind in ('target_missing', 'target_default', 'target_kwonly', 'target_return', 'wrapped'):
+    if kind in ('target_missing', 'target_default', 'target_kwonly', 'target_extra', 'target_return', 'wrapped'):
         assert target.rocm_sparse_attn_decode is not original
 
 
