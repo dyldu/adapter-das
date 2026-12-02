@@ -178,7 +178,7 @@ py-modules = ["sitecustomize"]
 "" = "../.."
 
 [tool.setuptools.package-data]
-"hcu_adapter.kernels" = ["fp8_scaled_mm_cpp.cpp"]
+"hcu_adapter.kernels" = ["fp8_scaled_mm_cpp.cpp", "int8_scaled_mm_cpp.cpp"]
 
 [tool.setuptools.packages.find]
 where = ["../.."]
