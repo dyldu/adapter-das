@@ -89,10 +89,32 @@ def grouped_projection(x, weight, scale):
         # A full 32K-token PCP8 prefill step supplies 4096 rows per rank.
         # Wider tiles reuse activations across more output channels on gfx938.
         if rows >= 512 and (groups, rank, width) == (8, 1024, 4096) and _supported_device(x.device.index):
-            bm, bn, warps = 128, 256, 8
+            bm, bn, bk, warps = 128, 256, 64, 8
+        elif width >= 256 and rank >= 64 and _supported_device(x.device.index):
+            # Decode and its padded verification rows benefit from a longer
+            # integer reduction tile. Grow the row tile with the workload so
+            # weights are reused instead of reloaded for every 32-row block.
+            # This changes scheduling only; quantization and scale order stay
+            # identical, including masked row/channel/reduction tails.
+            bm = min(128, max(16, triton.next_power_of_2(rows)))
+            bn = 64 if bm <= 64 else 128
+            processors = torch.cuda.get_device_properties(x.device).multi_processor_count
+            while (bm > 16 and
+                   groups * triton.cdiv(rows, bm) * triton.cdiv(rank, bn) < processors):
+                bm //= 2
+                if bm <= 64:
+                    bn = 64
+            bk = min(256, max(64, triton.next_power_of_2(width) // 16))
+            if (bk == 64 or
+                    groups * triton.cdiv(rows, bm) * triton.cdiv(rank, bn) < processors):
+                # Few independent groups/channels cannot fill the device with
+                # wide tiles. Short reductions also favor the smaller row tile.
+                bm, bn, bk, warps = 32, 64, 64, 4
+            else:
+                warps = 4 if bm <= 64 else 8
         else:
-            bm, bn, warps = 32, 64, 4
+            bm, bn, bk, warps = 32, 64, 64, 4
         _grouped_int8[(triton.cdiv(rows, bm), triton.cdiv(rank, bn), groups)](
-            codes, weight, scales, scale, result, rows, width, groups, rank, width, bm, bn, 64,
+            codes, weight, scales, scale, result, rows, width, groups, rank, width, bm, bn, bk,
             num_warps=warps)
     return result
