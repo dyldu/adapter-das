@@ -159,6 +159,7 @@
   "tests/vendor/test_flash_attn.py"
  ],
  "gpu": {
+  "tests/kernels/test_mla_native_plan_dynamic.py": "needs gfx938 and installed FlashMLA; exercises device scheduling and attention",
   "tests/adapter/test_ct_w4a8_real_loader.py": "no card: every test skips without a device",
   "tests/adapter/test_diffusion_allreduce_policy.py": "needs the host package 'sglang' (absent from the CPU job)",
   "tests/adapter/test_hisparse_build_entry.py": "needs the installed adapter package (the CPU job has none): its installed-fallback cases report ValueError instead of SyntaxError",

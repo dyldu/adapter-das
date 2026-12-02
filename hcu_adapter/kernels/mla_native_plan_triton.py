@@ -40,9 +40,85 @@ def _native_matches(provider, factory, metadata, device):
 
 if triton is not None:
     @triton.jit
+    def _simple_uniform_plan(Plan, Splits, smallest, capacity, one_per, ROWS: tl.constexpr):
+        chunks = tl.where(one_per, 1, smallest // capacity)
+        chunk_size = tl.where(one_per, smallest, capacity)
+        uniform_index = tl.arange(0, 512)
+        uniform_part, uniform_field = uniform_index // 8, uniform_index % 8
+        uniform_row, uniform_offset = uniform_part // chunks, uniform_part % chunks
+        uniform_active = uniform_row < ROWS
+        uniform_begin_req = tl.where(uniform_active, uniform_row, ROWS)
+        uniform_end_req = tl.where(uniform_active, uniform_row, ROWS - 1)
+        uniform_begin_block = tl.where(uniform_active, uniform_offset * chunk_size, 0)
+        uniform_end_block = tl.where(uniform_active, (uniform_offset + 1) * chunk_size, smallest)
+        uniform_split_idx = tl.where(uniform_active, uniform_offset, 0)
+        uniform_split_flag = (uniform_active & (chunks > 1)).to(tl.int32)
+        uniform_value = tl.where(uniform_field == 0, uniform_begin_req, 0)
+        uniform_value = tl.where(uniform_field == 1, uniform_end_req, uniform_value)
+        uniform_value = tl.where(uniform_field == 2, uniform_begin_block, uniform_value)
+        uniform_value = tl.where(uniform_field == 3, uniform_end_block, uniform_value)
+        uniform_value = tl.where(uniform_field == 4, uniform_split_idx, uniform_value)
+        uniform_value = tl.where((uniform_field == 5) | (uniform_field == 6), uniform_split_flag, uniform_value)
+        tl.store(Plan + uniform_index, uniform_value)
+        uniform_row_index = tl.arange(0, triton.next_power_of_2(ROWS + 1))
+        tl.store(Splits + uniform_row_index, uniform_row_index * chunks, uniform_row_index <= ROWS)
+
+
+    @triton.jit
+    def _uniform_native_plan(Plan, Splits, smallest, capacity, ROWS: tl.constexpr):
+        # In work coordinates a row occupies blocks + the native five-unit
+        # overhead. A part advances capacity units; landing inside a row's
+        # overhead rounds forward to the next row. Uniform rows therefore
+        # repeat after the first such rounding, even when rows > SM parts.
+        stride = smallest + 5
+        part_number = tl.arange(0, 64) + 1
+        offset = (part_number * capacity) % stride
+        period = tl.min(tl.where(offset >= smallest, part_number, 65), 0)
+        zero_period = tl.min(tl.where(offset == 0, part_number, 65), 0)
+        boundary_period = tl.minimum(period, zero_period)
+        cycle_work = tl.cdiv(period * capacity, stride) * stride
+        part = tl.arange(0, 64)
+        begin = (part // period) * cycle_work + (part % period) * capacity
+        end = ((part + 1) // period) * cycle_work + ((part + 1) % period) * capacity
+        begin = tl.minimum(begin, ROWS * stride)
+        end = tl.minimum(end, ROWS * stride)
+        begin_row, begin_block = begin // stride, begin % stride
+        end_row = tl.where(end % stride > 0, end // stride, end // stride - 1)
+        end_block = tl.where(end % stride > 0, end % stride, smallest)
+        active = begin_row < ROWS
+        before_row = tl.maximum(begin_row * stride - 1, 0)
+        prior_parts = (before_row // cycle_work) * period + tl.minimum(
+            period - 1, (before_row % cycle_work) // capacity)
+        prior_parts = tl.minimum(prior_parts, 63)
+        prior_splits = prior_parts - prior_parts // boundary_period
+        split_idx = part - part // boundary_period - prior_splits
+        starts_split = (begin_block != 0) & active
+        ends_split = (end_block != smallest) & active
+        shared_split = starts_split | ends_split
+        starts_split = tl.where(begin_row == end_row, shared_split, starts_split)
+        ends_split = tl.where(begin_row == end_row, shared_split, ends_split)
+        uniform_index = tl.arange(0, 512)
+        uniform_part, uniform_field = uniform_index // 8, uniform_index % 8
+        uniform_value = tl.where(uniform_field == 0, tl.gather(begin_row, uniform_part, 0), 0)
+        uniform_value = tl.where(uniform_field == 1, tl.gather(end_row, uniform_part, 0), uniform_value)
+        uniform_value = tl.where(uniform_field == 2, tl.gather(begin_block, uniform_part, 0), uniform_value)
+        uniform_value = tl.where(uniform_field == 3, tl.gather(end_block, uniform_part, 0), uniform_value)
+        uniform_value = tl.where(uniform_field == 4, tl.gather(tl.where(active, split_idx, 0), uniform_part, 0), uniform_value)
+        uniform_value = tl.where(uniform_field == 5, tl.gather(starts_split.to(tl.int32), uniform_part, 0), uniform_value)
+        uniform_value = tl.where(uniform_field == 6, tl.gather(ends_split.to(tl.int32), uniform_part, 0), uniform_value)
+        tl.store(Plan + uniform_index, uniform_value)
+        uniform_row_index = tl.arange(0, triton.next_power_of_2(ROWS + 1))
+        before_row = tl.maximum(uniform_row_index * stride - 1, 0)
+        prior_parts = (before_row // cycle_work) * period + tl.minimum(
+            period - 1, (before_row % cycle_work) // capacity)
+        prior_parts = tl.minimum(prior_parts, 63)
+        prefix = uniform_row_index + prior_parts - prior_parts // boundary_period
+        tl.store(Splits + uniform_row_index, prefix, uniform_row_index <= ROWS)
+
+    @triton.jit
     def _fresh_native_plan(Main, Extra, Plan, Splits,
                            ROWS: tl.constexpr, HAS_EXTRA: tl.constexpr):
-        lane = tl.arange(0, 64)
+        lane = tl.arange(0, triton.next_power_of_2(ROWS))
         main = tl.load(Main + lane, lane < ROWS, other=0)
         blocks = tl.cdiv(tl.maximum(main, 1), 64)
         if HAS_EXTRA:
@@ -54,59 +130,36 @@ if triton is not None:
         smallest = tl.min(tl.where(lane < ROWS, blocks, 2147483647), 0)
         largest = tl.max(blocks, 0)
         capacity = payload - 5
-        one_per = (capacity >= smallest) & (capacity - smallest <= 5)
-        whole_chunks = (capacity < smallest) & (smallest % capacity == 0)
-        if (smallest == largest) & (one_per | whole_chunks):
+        if smallest == largest:
+            one_per = (capacity >= smallest) & (capacity - smallest <= 5)
+            whole_chunks = (capacity < smallest) & (smallest % capacity == 0)
             chunks = tl.where(one_per, 1, smallest // capacity)
-            chunk_size = tl.where(one_per, smallest, capacity)
-            uniform_index = tl.arange(0, 512)
-            uniform_part, uniform_field = uniform_index // 8, uniform_index % 8
-            uniform_row, uniform_offset = uniform_part // chunks, uniform_part % chunks
-            uniform_active = uniform_row < ROWS
-            uniform_begin_req = tl.where(uniform_active, uniform_row, ROWS)
-            uniform_end_req = tl.where(uniform_active, uniform_row, ROWS - 1)
-            uniform_begin_block = tl.where(uniform_active, uniform_offset * chunk_size, 0)
-            uniform_end_block = tl.where(uniform_active, (uniform_offset + 1) * chunk_size, smallest)
-            uniform_split_idx = tl.where(uniform_active, uniform_offset, 0)
-            uniform_split_flag = (uniform_active & (chunks > 1)).to(tl.int32)
-            uniform_value = tl.where(uniform_field == 0, uniform_begin_req, 0)
-            uniform_value = tl.where(uniform_field == 1, uniform_end_req, uniform_value)
-            uniform_value = tl.where(uniform_field == 2, uniform_begin_block, uniform_value)
-            uniform_value = tl.where(uniform_field == 3, uniform_end_block, uniform_value)
-            uniform_value = tl.where(uniform_field == 4, uniform_split_idx, uniform_value)
-            uniform_value = tl.where((uniform_field == 5) | (uniform_field == 6), uniform_split_flag, uniform_value)
-            tl.store(Plan + uniform_index, uniform_value)
-            uniform_row_index = tl.arange(0, 128)
-            tl.store(Splits + uniform_row_index, uniform_row_index * chunks, uniform_row_index <= ROWS)
+            if (one_per | whole_chunks) & (ROWS * chunks <= 64):
+                _simple_uniform_plan(Plan, Splits, smallest, capacity, one_per, ROWS)
+            else:
+                _uniform_native_plan(Plan, Splits, smallest, capacity, ROWS)
         else:
-            req, block, split, cumulative = 0, 0, 0, 0
+            # Prefix work coordinates let each part find every completed row
+            # with parallel reductions, rather than a serial loop over rows.
+            prefix = tl.cumsum(tl.where(lane < ROWS, blocks + 5, 0), 0)
+            cursor, req, block, split, prior_splits = 0, 0, 0, 0, 0
             tl.store(Splits, 0)
             for part in range(64):
                 first_req, first_block, first_split = req, block, split
                 starts_split = block != 0
-                available = payload
-                while (req < ROWS) & (available > 0):
-                    index = tl.full((1,), 0, tl.int32) + req
-                    size = tl.sum(tl.gather(blocks, index, 0), 0)
-                    remaining = size - block
-                    if available >= remaining + 5:
-                        cumulative += split + 1
-                        tl.store(Splits + req + 1, cumulative)
-                        available -= remaining + 5
-                        req += 1
-                        block, split = 0, 0
-                    else:
-                        if available > 5:
-                            block += available - 5
-                            split += 1
-                        available = 0
-                end_req = tl.where(block > 0, req, req - 1)
-                prev_index = tl.full((1,), 0, tl.int32) + tl.maximum(req - 1, 0)
-                prev_size = tl.sum(tl.gather(blocks, prev_index, 0), 0)
+                proposed = cursor + capacity
+                rounded = tl.max(tl.where((lane < ROWS) & (prefix - 5 <= proposed), prefix, 0), 0)
+                cursor = tl.minimum(total, tl.maximum(proposed, rounded))
+                complete = (lane < ROWS) & (prefix <= cursor)
+                next_req = tl.sum(complete.to(tl.int32), 0)
+                before = tl.max(tl.where(complete, prefix, 0), 0)
+                block = tl.where(next_req < ROWS, cursor - before, 0)
+                prev_size = tl.sum(tl.where(lane == next_req - 1, blocks, 0), 0)
+                tl.store(Splits + lane + 1, lane + 1 + prior_splits,
+                         (lane >= req) & (lane < next_req) & (lane < ROWS))
+                end_req = tl.where(block > 0, next_req, next_req - 1)
                 end_block = tl.where(block > 0, block, prev_size)
-                end_index = tl.full((1,), 0, tl.int32) + tl.maximum(end_req, 0)
-                end_size = tl.sum(tl.gather(blocks, end_index, 0), 0)
-                ends_split = end_block != end_size
+                ends_split = block > 0
                 shared_split = starts_split | ends_split
                 starts_split = tl.where(first_req == end_req, shared_split, starts_split)
                 ends_split = tl.where(first_req == end_req, shared_split, ends_split)
@@ -119,6 +172,9 @@ if triton is not None:
                 value = tl.where(field == 5, starts_split.to(tl.int32), value)
                 value = tl.where(field == 6, ends_split.to(tl.int32), value)
                 tl.store(Plan + part * 8 + field, value)
+                prior_splits += (block > 0).to(tl.int32)
+                split = tl.where(block > 0, tl.where(next_req == req, split + 1, 1), 0)
+                req = next_req
 
 
 @torch.inference_mode()
@@ -159,7 +215,9 @@ def qualify_native_plan(device):
                 torch.ops._C.fused_deepseek_v4_kv_rope_insert(
                     kv, cache, values, values, cos_sin, block, None, False)
                 caches[block] = cache.unsqueeze(-2)
-            for rows in (1, 8, 48, 64):
+            for rows, uniform in ((1, False), (8, False), (48, False),
+                                  (64, False), (65, False), (129, False),
+                                  (65, True), (129, True)):
                 q = torch.full((rows, 1, 64, 512), 0.25, device=device, dtype=torch.bfloat16)
                 row = torch.arange(rows, device=device, dtype=torch.int32)
                 for main_block, extra_block in ((32, 0), (64, 32), (32, 64)):
@@ -170,6 +228,10 @@ def qualify_native_plan(device):
                                   % 256).repeat(rows, 1, 1) if extra_block else None)
                     main = (row * 65) % (main_width + 1)
                     extra = (row * 127 + 65) % (extra_width + 1) if extra_block else None
+                    if uniform:
+                        main.fill_(main_width)
+                        if extra is not None:
+                            extra.fill_(extra_width)
                     args = dict(q=q, k_cache=caches[main_block], block_table=None,
                                 cache_seqlens=None, head_dim_v=512, softmax_scale=512**-.5,
                                 causal=False, is_fp8_kvcache=True, indices=main_ids,
@@ -212,7 +274,7 @@ def qualify_native_plan(device):
 def prepare_native_plan(main, extra, native_heads, main_width, extra_width, provider, factory, cache_blocks):
     """Keep a fresh native object; fill supported plans from current counts."""
     metadata = factory()[0]
-    if (triton is None or main.ndim != 1 or not 0 < main.numel() <= 64
+    if (triton is None or main.ndim != 1 or main.numel() == 0
             or native_heads != 64 or not 0 < main_width <= 2048 or main_width % 64
             or len(cache_blocks) != 2 or cache_blocks[0] not in (32, 64)
             or cache_blocks[1] not in ((0,) if extra is None else (32, 64))
