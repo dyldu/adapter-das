@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 from functools import lru_cache
 import hashlib
+import json
 import logging
 from pathlib import Path
 import subprocess
@@ -12,18 +13,47 @@ import tempfile
 import torch
 
 
-def _library_signature(source, header, library):
-    """Pin source/header/vendor bytes without timestamps or stat formatting."""
-    digest = hashlib.sha256()
-    for path in (source, header, library):
-        # Hash files independently to keep their boundaries unambiguous. Stream
-        # the vendor library so cache lookup does not allocate a full copy.
-        content = hashlib.sha256()
-        with path.open('rb') as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                content.update(chunk)
-        digest.update(content.digest())
-    return digest.hexdigest()[:24]
+# Digest of the provider source used for the existing local plan format.
+# Loading packaged defaults changes the binary, but not the plan contract.
+_PLAN_SOURCE_DIGEST = bytes.fromhex(
+    'be0443691beac70e736250f2dc0d984a1cf5b3cdea1d98048bc3daddfcda891f'
+)
+
+
+def _file_digest(path):
+    content = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            content.update(chunk)
+    return content.digest()
+
+
+def _signature(source_digest, vendor_digests):
+    return hashlib.sha256(source_digest + b''.join(vendor_digests)).hexdigest()[:24]
+
+
+@lru_cache(maxsize=16)
+def _bundled_plans(vendor_digests, device):
+    properties = torch.cuda.get_device_properties(device)
+    architecture = getattr(properties, 'gcnArchName', '').split(':')[0]
+    compute_units = properties.multi_processor_count
+    if (architecture, compute_units) != ('gfx938', 64):
+        return {}
+    manifest = Path(__file__).with_name('int8_scaled_mm_gfx938_64.json')
+    try:
+        data = json.loads(manifest.read_text(encoding='utf-8'))
+        if (data['schema_version'] != 1
+                or data['architecture'] != architecture
+                or data['compute_units'] != compute_units
+                or (data['header_sha256'], data['library_sha256'])
+                != tuple(digest.hex() for digest in vendor_digests)):
+            return {}
+        return {
+            tuple(map(int, shape.split('_'))): name.encode()
+            for shape, name in data['plans'].items()
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
 
 
 @lru_cache(maxsize=1)
@@ -47,8 +77,9 @@ def _load_library():
     header=root/'include/hipblaslt/hipblaslt.h'
     library=root/'lib/libhipblaslt.so'
     if not source.is_file() or not header.is_file() or not library.is_file():return None
-    signature=_library_signature(source, header, library)
-    directory=Path.home()/'.cache/hcu_adapter/int8_lt'/signature
+    vendor_digests = (_file_digest(header), _file_digest(library))
+    cache_root = Path.home() / '.cache/hcu_adapter/int8_lt'
+    directory = cache_root / _signature(_file_digest(source), vendor_digests)
     directory.mkdir(parents=True,exist_ok=True)
     with (directory/'build.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
@@ -64,9 +95,10 @@ def _load_library():
                 if result.returncode:raise RuntimeError('vendor extension compile failed')
                 built.replace(target)
     lib=ctypes.CDLL(str(target));fn=lib.hcu_int8_lt_run
-    fn.argtypes=[ctypes.c_int]*3+[ctypes.c_void_p]*6+[ctypes.c_char_p,ctypes.c_int]
+    fn.argtypes=[ctypes.c_int]*3+[ctypes.c_void_p]*6+[ctypes.c_char_p,ctypes.c_char_p,ctypes.c_int]
     fn.restype=ctypes.c_int
-    lib.plan_root=directory/'plans'
+    lib.plan_root = cache_root / _signature(_PLAN_SOURCE_DIGEST, vendor_digests) / 'plans'
+    lib.vendor_digests = vendor_digests
     return lib
 
 
@@ -92,7 +124,7 @@ def try_scaled_mm(a,w,sa,sw,*,tune=False):
     Shape families are bounded by the vendor tile domain, never by one batch
     size or request length. Unseen capture shapes retain the original provider.
     Pass tune=True only during independent offline tuning; serving reads its
-    cached solution or uses the current vendor default without benchmarking.
+    local or bundled solution or uses the vendor default without benchmarking.
     """
     if (not a.is_cuda or a.dtype!=torch.int8 or w.dtype!=a.dtype
         or a.ndim!=2 or w.ndim!=2 or not a.is_contiguous() or not w.is_contiguous()
@@ -115,8 +147,9 @@ def try_scaled_mm(a,w,sa,sw,*,tune=False):
         if lib is None:return None
         directory=_plan_directory(lib.plan_root,a.device)
         allow_tune=0 if capturing else (2 if tune else 1)
+        bundled = _bundled_plans(lib.vendor_digests, a.device).get((m, n, k)) if allow_tune == 1 else None
         out=torch.empty((m,n),device=a.device,dtype=torch.bfloat16)
         result=lib.hcu_int8_lt_run(m,n,k,a.data_ptr(),w.data_ptr(),sa.data_ptr(),sw.data_ptr(),
-            out.data_ptr(),torch.cuda.current_stream(a.device).cuda_stream,directory,allow_tune)
+            out.data_ptr(),torch.cuda.current_stream(a.device).cuda_stream,directory,bundled,allow_tune)
         if result<0:raise RuntimeError('INT8 vendor heuristic execution failed')
         return out if result else None

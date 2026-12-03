@@ -379,3 +379,12 @@ def test_adapter_wheel_ships_vendor_gemm_source(adapter_wheel, tmp_path, provide
         archive.extract("hcu_adapter/kernels/" + provider + ".py", tmp_path)
     installed = tmp_path / ("hcu_adapter/kernels/" + provider + ".py")
     assert installed.with_suffix(".cpp").read_bytes() == (REPO_ROOT / relative).read_bytes()
+
+
+def test_adapter_wheel_ships_int8_tuning_plans(adapter_wheel):
+    relative = "hcu_adapter/kernels/int8_scaled_mm_gfx938_64.json"
+    with zipfile.ZipFile(adapter_wheel) as archive:
+        installed = archive.read(relative)
+
+    assert installed == (REPO_ROOT / relative).read_bytes()
+    assert len(json.loads(installed)["plans"]) == 630

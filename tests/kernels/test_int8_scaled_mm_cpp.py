@@ -115,3 +115,56 @@ def test_offline_plan_reloads_and_unknown_names_fall_back(tmp_path, monkeypatch)
     plans[0].write_text('unknown solution name\n')
     _independent(fresh(), *args)
     assert plans[0].read_text() == 'unknown solution name\n'
+
+
+@torch.inference_mode()
+def test_bundled_plan_loads_with_empty_cache_and_local_plan_takes_priority(tmp_path, monkeypatch):
+    import ctypes
+    from concurrent.futures import ThreadPoolExecutor
+    from hcu_adapter.kernels import int8_scaled_mm_cpp as kernel
+
+    lib = kernel._library()
+    assert lib is not None
+    device = torch.device('cuda', torch.cuda.current_device())
+    plans = kernel._bundled_plans(lib.vendor_digests, device)
+    if not plans:
+        pytest.skip('requires the DTK and CU count qualified by the bundled plans')
+    assert kernel._bundled_plans((b'', b''), device) == {}
+    monkeypatch.setattr(lib, 'plan_root', tmp_path)
+    shapes = ((6, 32768, 1280), (1, 129280, 5120), (6, 5120, 2304))
+    get_name = lib.hcu_int8_lt_name
+    get_name.argtypes = [ctypes.c_int] * 4 + [ctypes.c_char_p, ctypes.c_size_t]
+    get_name.restype = ctypes.c_int
+
+    def execute(args, shape):
+        out = kernel.try_scaled_mm(*args)
+        name = ctypes.create_string_buffer(256)
+        assert get_name(device.index, *shape, name, len(name)) == 1
+        torch.cuda.synchronize(device)
+        return out, name.value
+
+    def fresh(args, shape):
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            return executor.submit(execute, args, shape).result()
+
+    for shape in shapes:
+        args = _inputs(*shape)
+        torch.cuda.synchronize(device)
+        output, selected = fresh(args, shape)
+        assert selected == plans[shape]
+        columns = [0, shape[1] // 2, shape[1] - 1]
+        a, w, sa, sw = args
+        _independent(output[:, columns], a, w[columns], sa, sw[columns])
+        with monkeypatch.context() as context:
+            context.setattr(kernel, '_bundled_plans', lambda *_: {})
+            _, default = fresh(args, shape)
+        if default != selected:
+            break
+    else:
+        pytest.fail('expected a bundled selection distinct from the default heuristic')
+
+    assert not list(tmp_path.rglob('*.plan'))
+    plan, = tmp_path.glob('*/')
+    (plan / ('_'.join(map(str, shape)) + '.plan')).write_bytes(default + b'\n')
+    _, local = fresh(args, shape)
+    assert local == default

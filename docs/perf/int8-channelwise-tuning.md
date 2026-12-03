@@ -6,11 +6,18 @@ without bias. Runtime dimensions and masked tails determine vendor admission;
 there is no batch-size, model-width, or CU-count whitelist. Other contracts use
 the official provider.
 
-Serving does not time algorithms. On its first eager call for a shape it reads
-a previously tuned solution name or uses the vendor's default heuristic.
-An unseen shape during graph capture uses the official provider; a subsequent
-eager call can prepare it. Handles and descriptors are private to each device
-and host thread, and graph replay always reads the current inputs and scales.
+On its first eager call for a shape, serving checks a local tuning plan, then
+the defaults shipped in the adapter wheel, then the vendor's default heuristic.
+The shipped plans cover 630 shapes on gfx938 with 64 CUs and apply only when the
+installed hipBLASLt header and library match the validated DTK fingerprints.
+Solution names from both sources must match a zero-workspace candidate in the
+installed library's heuristic list. A new installation can use the shipped
+plans automatically without running a tuning job.
+
+Serving skips algorithm timing. An unseen shape during graph capture uses the
+official provider. A subsequent eager call can prepare it. Handles and
+descriptors are private to each device and host thread, and graph replay reads
+the current inputs and scales.
 
 To tune, call the provider in an independent process, before starting distributed
 serving, using representative shapes and the same GPU and DTK installation:
@@ -26,11 +33,11 @@ assert output is not None
 Tuning enumerates the installed deterministic channelwise algorithm family,
 compares median graph timings, and requires at least a 5% gain over the initial
 heuristic to replace it. It is rejected during capture or initialized distributed
-execution. Cached solution names live below
+execution. `tune=True` skips the shipped defaults so it can tune shapes without
+a valid local plan. Existing compatible local plans remain reusable. Cached
+solution names live below
 `~/.cache/hcu_adapter/int8_lt/<source-and-vendor-signature>/plans/<arch>_<CU>/`.
-Each name is re-admitted through the installed library's current heuristic list;
-unknown names fall back to its default. Only explicit offline tuning writes
-these files. No tensor, device scratch, or opaque vendor algorithm is persisted.
+Only explicit offline tuning writes these files. They contain solution names.
 
 The C ABI helper compiles against `/opt/dtk` with a host C++17 compiler outside
 graph capture. If the toolchain or build cache is unavailable, the bridge uses
