@@ -7,12 +7,15 @@ there is no batch-size, model-width, or CU-count whitelist. Other contracts use
 the official provider.
 
 On its first eager call for a shape, serving checks a local tuning plan, then
-the defaults shipped in the adapter wheel, then the vendor's default heuristic.
-The shipped plans cover 630 shapes on gfx938 with 64 CUs and apply only when the
+the defaults checked into the source tree, then the vendor's default heuristic.
+The defaults are stored beside the INT8 provider and also included in the
+adapter wheel. Use the updated adapter checkout with your usual vLLM launch
+command to pick up the plans automatically.
+
+The checked-in plans cover 630 shapes on gfx938 with 64 CUs and apply when the
 installed hipBLASLt header and library match the validated DTK fingerprints.
 Solution names from both sources must match a zero-workspace candidate in the
-installed library's heuristic list. A new installation can use the shipped
-plans automatically without running a tuning job.
+installed library's heuristic list.
 
 Serving skips algorithm timing. An unseen shape during graph capture uses the
 official provider. A subsequent eager call can prepare it. Handles and
