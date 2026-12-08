@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Skip only local empty-row computation for the distinct DSV4.1 FP8 method.
+"""Native CT FP8 delegation, empty rows and scoped input quantization.
 
 CT still owns weight creation/finalization and every nonempty computation. The
 outer Linear forward still runs, including its distributed collectives. Native
@@ -11,10 +11,13 @@ from __future__ import annotations
 from math import prod
 
 import torch
+from hcu_adapter.rms_fp8_scope import lookup as _rms_fp8_lookup
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     as_quantized_activation,
+    get_input_quant_key,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym
 from vllm.model_executor.layers.linear import register_weight_loader_v2_supported_method
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsLinearMethod,
@@ -23,9 +26,14 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 
 @register_weight_loader_v2_supported_method
 class HcuDSV41ChannelFP8LinearMethod(CompressedTensorsLinearMethod):
-    """Keep CT's fused weight-loader ABI; specialize only empty local inputs."""
+    """Keep CT's loader/GEMM ABI and accept an exact scoped FP8 consumer."""
 
     def apply(self, layer, x: torch.Tensor | QuantizedActivation, bias=None):
+        if isinstance(x, torch.Tensor):
+            pair = _rms_fp8_lookup(x, layer)
+            if (pair is not None and not layer._forward_hooks and not layer._forward_pre_hooks
+                    and get_input_quant_key(layer) == kFp8DynamicTokenSym):
+                x = QuantizedActivation(pair[0], pair[1], x.dtype, x.shape, kFp8DynamicTokenSym)
         shape = x.orig_shape if isinstance(x, QuantizedActivation) else x.shape
         if len(shape) < 2 or prod(shape[:-1]) != 0:
             return super().apply(layer, x, bias)
