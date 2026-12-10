@@ -12,9 +12,33 @@ from __future__ import annotations
 from importlib import import_module
 import inspect
 import logging
+import sys
 
 _LOG = logging.getLogger('hcu.adapter')
 _MARKER = '_hcu_lightop_scaled_mm'
+
+
+def _piecewise_capture_group() -> int:
+    """Share one hipBLASLt capture handle per stream across serial PIECEWISE segments.
+
+    Under FULL_AND_PIECEWISE, vLLM captures ~20 PIECEWISE sizes (~41 graph
+    segments each) before FULL graphs. Grouping those strictly serial segments
+    prevents PIECEWISE capture from exhausting the capture-handle budget before
+    Target FULL and Draft FULL graphs are recorded.
+    """
+    bcg = sys.modules.get('vllm.compilation.breakable_cudagraph')
+    if bcg is not None:
+        cls = getattr(bcg, 'BreakableCUDAGraphCapture', None)
+        if cls is not None and cls.is_active():
+            return 1
+    fc_mod = sys.modules.get('vllm.forward_context')
+    if fc_mod is not None:
+        is_avail = getattr(fc_mod, 'is_forward_context_available', None)
+        if callable(is_avail) and is_avail():
+            mode = getattr(fc_mod.get_forward_context(), 'cudagraph_runtime_mode', None)
+            if getattr(mode, 'name', None) == 'PIECEWISE':
+                return 1
+    return 0
 
 
 def install() -> bool:
@@ -74,6 +98,10 @@ def install() -> bool:
     from hcu_adapter.kernels.scaled_mm_lightop import scaled_mm, supported
     from hcu_adapter.kernels.fp8_scaled_mm_cpp import try_scaled_mm
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm as try_int8_scaled_mm
+    from hcu_adapter.kernels.int8_hip_gemm import (
+        try_hip_scaled_mm,
+        warmup as warmup_hip_scaled_mm,
+    )
 
     architecture = detection.architecture
     native_warmed_devices = set()
@@ -87,12 +115,31 @@ def install() -> bool:
             # The vendor handle and capture predicate both follow the tensor device.
             with torch.cuda.device(A.device):
                 if A.dtype == torch.int8 and architecture == 'gfx938':
-                    if out_dtype == torch.bfloat16 and bias is None:
+                    if out_dtype == torch.bfloat16:
+                        if isinstance(A, torch.Tensor) and not torch.cuda.is_current_stream_capturing():
+                            warmup_hip_scaled_mm()
                         sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()
                         sb = Bs.reshape(-1, 1).expand(B.shape[1], 1).contiguous()
-                        optimized = try_int8_scaled_mm(A, B.t(), sa, sb)
-                        if optimized is not None:
-                            return optimized
+                        w_nk = B.t()
+                        if 1 <= A.shape[0] <= 48:
+                            optimized = try_hip_scaled_mm(A, w_nk, sa, sb, bias=bias)
+                            if optimized is not None:
+                                return optimized
+                        if bias is None:
+                            capture_group = (
+                                _piecewise_capture_group()
+                                if torch.cuda.is_current_stream_capturing()
+                                else 0
+                            )
+                            optimized = (
+                                try_int8_scaled_mm(
+                                    A, w_nk, sa, sb, capture_group=capture_group
+                                )
+                                if capture_group
+                                else try_int8_scaled_mm(A, w_nk, sa, sb)
+                            )
+                            if optimized is not None:
+                                return optimized
                     # Never enter the installed legacy INT8 dispatch on a miss:
                     # it can report success with unwritten output. Qualification
                     # and official fallback cover all shapes without a blacklist.

@@ -247,8 +247,8 @@ constexpr int max_capture_handles=128;
 
 // Weak ownership here is essential: thread exit must not destroy a handle
 // that a live graph can replay on another thread or stream.
-using CaptureKey=std::tuple<int,unsigned long long,StreamKey>;
-struct CaptureHandle {Handle* handle;};
+using CaptureKey=std::tuple<int,bool,unsigned long long,StreamKey>;
+struct CaptureHandle {Handle* handle;hipGraph_t last_graph=nullptr;};
 thread_local std::map<CaptureKey,std::weak_ptr<CaptureHandle>> captures;
 
 void prune_captures() {
@@ -272,13 +272,28 @@ int capture_count(int device) {
 void release_capture_token(void* raw) {
     delete static_cast<std::shared_ptr<CaptureHandle>*>(raw);
 }
+void attach_capture_token(hipGraph_t graph,const std::shared_ptr<CaptureHandle>& token) {
+    auto* owner=new std::shared_ptr<CaptureHandle>(token);
+    hipUserObject_t object=nullptr;
+    const auto created=hipUserObjectCreate(&object,owner,release_capture_token,1,
+                                          hipUserObjectNoDestructorSync);
+    if(created!=hipSuccess) {delete owner;hip_check(created);}
+    const auto retained=hipGraphRetainUserObject(graph,object,1,hipGraphUserObjectMove);
+    if(retained!=hipSuccess) {(void)hipUserObjectRelease(object,1);hip_check(retained);}
+}
 Handle* capture_handle(int device,unsigned long long id,hipGraph_t graph,
-                       const StreamKey& stream_id) {
-    const CaptureKey key{device,id,stream_id};
+                       const StreamKey& stream_id,bool shared_group) {
+    const CaptureKey key{device,shared_group,id,stream_id};
     auto entry=captures.find(key);
     if(entry!=captures.end()) {
         auto token=entry->second.lock();
-        if(token)return token->handle;
+        if(token) {
+            if(shared_group && token->last_graph!=graph) {
+                attach_capture_token(graph,token);
+                token->last_graph=graph;
+            }
+            return token->handle;
+        }
         captures.erase(entry);
     }
     if(capture_count(device)>=max_capture_handles)return nullptr;
@@ -293,19 +308,13 @@ Handle* capture_handle(int device,unsigned long long id,hipGraph_t graph,
     // Construct host bookkeeping before transferring the spare. On failure,
     // its deleter returns the handle to the warm pool without any HIP calls.
     auto retired=std::make_unique<RetiredHandle>(RetiredHandle{device,nullptr});
-    auto value=std::make_unique<CaptureHandle>(CaptureHandle{spare.get()});
+    auto value=std::make_unique<CaptureHandle>(CaptureHandle{spare.get(),graph});
     auto* item=retired.release();spare.release();donor->second.capture_spares.pop_back();
     auto token=std::shared_ptr<CaptureHandle>(value.release(),
         [item](CaptureHandle* value) {
             item->handle=value->handle;retire_graph_handle(item);delete value;
         });
-    auto* owner=new std::shared_ptr<CaptureHandle>(token);
-    hipUserObject_t object=nullptr;
-    const auto created=hipUserObjectCreate(&object,owner,release_capture_token,1,
-                                          hipUserObjectNoDestructorSync);
-    if(created!=hipSuccess) {delete owner;hip_check(created);}
-    const auto retained=hipGraphRetainUserObject(graph,object,1,hipGraphUserObjectMove);
-    if(retained!=hipSuccess) {(void)hipUserObjectRelease(object,1);hip_check(retained);}
+    attach_capture_token(graph,token);
     captures.emplace(key,token);
     return token->handle;
 }
@@ -346,9 +355,9 @@ StreamKey stream_key(int device,hipStream_t stream) {
 }
 
 // 0=fallback without touching output; 1=executed; negative=execution failure.
-extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
+extern "C" int hcu_int8_lt_run_grouped(int m,int n,int k,const void* a,const void* w,
         const void* sa,const void* sw,void* out,void* raw_stream,
-        const char* cache_directory,int allow_tune) {
+        const char* cache_directory,int allow_tune,unsigned long long capture_group) {
     try {
         int device;hip_check(hipGetDevice(&device));
         auto stream=static_cast<hipStream_t>(raw_stream);
@@ -381,7 +390,9 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
                 }
             }
             if(!state)return 0;
-            auto* owned=capture_handle(device,capture_id,graph,stream_id);
+            const bool shared_group=capture_group!=0;
+            auto* owned=capture_handle(device,shared_group ? capture_group : capture_id,
+                                       graph,stream_id,shared_group);
             if(!owned)return 0;
             state->scales(sa,sw);
             state->run(owned->value,state->algo,a,w,out,stream);return 1;
@@ -434,6 +445,12 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
         }
         return 1;
     } catch(...) {return -1;}
+}
+
+extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
+        const void* sa,const void* sw,void* out,void* raw_stream,
+        const char* cache_directory,int allow_tune) {
+    return hcu_int8_lt_run_grouped(m,n,k,a,w,sa,sw,out,raw_stream,cache_directory,allow_tune,0);
 }
 
 extern "C" int hcu_int8_lt_name(int device,int m,int n,int k,char* output,size_t size) {

@@ -5,8 +5,139 @@ from functools import lru_cache
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from .indexer_topk_post_triton import _supported_device
+
+
+@triton.jit
+def _fast_in_quant_int8(x_ptr, xq_ptr, scale_ptr, N: tl.constexpr, BLOCK: tl.constexpr):
+    row_id = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + row_id.to(tl.int64) * N + cols).to(tl.float32)
+    absmax = tl.maximum(tl.max(tl.abs(x)), 1e-10)
+    scale_x = absmax / 127
+    x_q = x * (127 / absmax)
+    x_q = libdevice.nearbyint(x_q).to(tl.int8)
+    tl.store(xq_ptr + row_id.to(tl.int64) * N + cols, x_q)
+    tl.store(scale_ptr + row_id, scale_x)
+
+
+@triton.jit
+def _grouped_int8_decode_sk1(
+    codes, weight, row_scale, channel_scale, out, rows,
+    groups: tl.constexpr, rank: tl.constexpr, width: tl.constexpr,
+    bm: tl.constexpr, bn: tl.constexpr, bk: tl.constexpr,
+):
+    m = tl.program_id(0) * bm + tl.arange(0, bm)
+    n = tl.program_id(1) * bn + tl.arange(0, bn)
+    group = tl.program_id(2)
+    k = tl.arange(0, bk)
+    mask_m = m < rows
+    a = codes + (m[:, None].to(tl.int64) * groups + group) * width + k[None, :].to(tl.int64)
+    b = weight + (group * rank + n[None, :].to(tl.int64)) * width + k[:, None].to(tl.int64)
+    acc = tl.zeros((bm, bn), dtype=tl.int32)
+    for _ in range(width // bk):
+        av = tl.load(a, mask=mask_m[:, None], other=0)
+        bv = tl.load(b)
+        acc = tl.dot(av, bv, acc, out_dtype=tl.int32)
+        a += bk
+        b += bk
+    xs = tl.load(row_scale + m * groups + group, mask=mask_m, other=0.0).to(tl.float32)
+    ws = tl.load(channel_scale + group * rank + n).to(tl.float32)
+    v = (acc.to(tl.float32) * xs[:, None] * ws[None, :]).to(tl.bfloat16)
+    tl.store(
+        out + (m[:, None].to(tl.int64) * groups + group) * rank + n[None, :].to(tl.int64),
+        v, mask=mask_m[:, None],
+    )
+
+
+@triton.jit
+def _grouped_int8_splitk_s1(
+    codes, weight, partial, rows,
+    groups: tl.constexpr, rank: tl.constexpr, width: tl.constexpr,
+    bm: tl.constexpr, bn: tl.constexpr, bk: tl.constexpr, split_k: tl.constexpr,
+):
+    pid_mn = tl.program_id(0)
+    group = tl.program_id(1)
+    pid_k = tl.program_id(2)
+    num_n = rank // bn
+    pid_m = pid_mn // num_n
+    pid_n = pid_mn % num_n
+
+    k_tiles = width // bk
+    t_start = (pid_k * k_tiles) // split_k
+    t_end = ((pid_k + 1) * k_tiles) // split_k
+
+    m = pid_m * bm + tl.arange(0, bm)
+    n = pid_n * bn + tl.arange(0, bn)
+    k = tl.arange(0, bk)
+    mask_m = m < rows
+
+    base_k = t_start * bk
+    a = codes + (m[:, None].to(tl.int64) * groups + group) * width + (base_k + k[None, :]).to(tl.int64)
+    b = weight + (group * rank + n[None, :].to(tl.int64)) * width + (base_k + k[:, None]).to(tl.int64)
+    acc = tl.zeros((bm, bn), dtype=tl.int32)
+    for _ in range(t_start, t_end):
+        av = tl.load(a, mask=mask_m[:, None], other=0)
+        bv = tl.load(b)
+        acc = tl.dot(av, bv, acc, out_dtype=tl.int32)
+        a += bk
+        b += bk
+
+    out_cols = groups * rank
+    p_base = pid_k.to(tl.int64) * rows * out_cols
+    p_ptrs = partial + p_base + (m[:, None].to(tl.int64) * groups + group) * rank + n[None, :].to(tl.int64)
+    tl.store(p_ptrs, acc, mask=mask_m[:, None])
+
+
+@triton.jit
+def _grouped_int8_splitk_s2_bf16(
+    partial, row_scale, channel_scale, out, rows,
+    groups: tl.constexpr, rank: tl.constexpr, split_k: tl.constexpr, block_n: tl.constexpr,
+):
+    row = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    group = tl.program_id(2)
+    n = pid_n * block_n + tl.arange(0, block_n)
+    out_cols = groups * rank
+    stride_s = tl.full((), 1, tl.int64) * rows * out_cols
+    base = (row.to(tl.int64) * groups + group) * rank + n.to(tl.int64)
+    acc = tl.zeros((block_n,), dtype=tl.int32)
+    for s in tl.static_range(split_k):
+        acc += tl.load(partial + s * stride_s + base)
+    xs = tl.load(row_scale + row * groups + group).to(tl.float32)
+    ws = tl.load(channel_scale + group * rank + n).to(tl.float32)
+    v = (acc.to(tl.float32) * xs * ws).to(tl.bfloat16)
+    tl.store(out + base, v)
+
+
+@triton.jit
+def _grouped_int8_splitk_s2_quant(
+    partial, row_scale, channel_scale, z_q, z_s, rows,
+    groups: tl.constexpr, rank: tl.constexpr, split_k: tl.constexpr,
+):
+    row = tl.program_id(0)
+    OUT_COLS: tl.constexpr = groups * rank
+    cols = tl.arange(0, OUT_COLS)
+    grp = cols // rank
+
+    stride_s = tl.full((), 1, tl.int64) * rows * OUT_COLS
+    base = row.to(tl.int64) * OUT_COLS + cols.to(tl.int64)
+    acc = tl.zeros((OUT_COLS,), dtype=tl.int32)
+    for s in tl.static_range(split_k):
+        acc += tl.load(partial + s * stride_s + base)
+    xs = tl.load(row_scale + row * groups + grp).to(tl.float32)
+    ws = tl.load(channel_scale + cols).to(tl.float32)
+    # Match unfused BF16 WO-A output followed by symmetric dynamic per-token INT8 quant.
+    v = (acc.to(tl.float32) * xs * ws).to(tl.bfloat16).to(tl.float32)
+    absmax = tl.max(tl.abs(v), axis=0)
+    scale = absmax / 127.0
+    inv = tl.where(absmax == 0.0, 0.0, 127.0 / absmax)
+    q = libdevice.nearbyint(v * inv)
+    q = tl.minimum(tl.maximum(q, -128.0), 127.0).to(tl.int8)
+    tl.store(z_q + base, q)
+    tl.store(z_s + row, scale)
 
 
 @triton.jit
@@ -81,11 +212,84 @@ def try_grouped_projection(x, weight, scale):
     return out
 
 
+def _decode_wo_a_eligible(x, weight, scale):
+    return (
+        x.is_cuda
+        and x.ndim == 3
+        and x.shape[1:] == (8, 4096)
+        and 1 <= x.shape[0] <= 48
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.shape == (8192, 4096)
+        and weight.dtype == torch.int8
+        and weight.is_contiguous()
+        and scale.shape in ((8192, 1), (8192,))
+        and scale.dtype == torch.float32
+        and scale.is_contiguous()
+        and x.device == weight.device == scale.device
+        and _supported_device(x.device.index)
+    )
+
+
+def grouped_projection_quantized(x, weight, scale):
+    """Fused WO-A grouped INT8 projection + per-token dynamic INT8 output quant.
+
+    Returns ``(z_q [M, 8192] int8, z_s [M, 1] fp32)`` bit-identical to running
+    ``grouped_projection(x, weight, scale).flatten(1)`` followed by symmetric
+    dynamic per-token INT8 quantization, eliminating the intermediate BF16 HBM
+    round-trip and separate WO-B activation quantization launch. Returns None
+    when inputs fall outside the verified gfx938 decode contract.
+    """
+    if not _decode_wo_a_eligible(x, weight, scale):
+        return None
+    rows = x.shape[0]
+    bm = 16 if rows <= 16 else 32 if rows <= 32 else 64
+    codes = torch.empty((rows * 8, 4096), dtype=torch.int8, device=x.device)
+    scales = torch.empty((rows * 8,), dtype=torch.float32, device=x.device)
+    _fast_in_quant_int8[(rows * 8,)](x, codes, scales, 4096, 4096, num_warps=4, num_stages=1)
+    split_k, bn, bk = 2, 128, 256
+    partial = torch.empty((split_k, rows, 8192), dtype=torch.int32, device=x.device)
+    _grouped_int8_splitk_s1[(triton.cdiv(rows, bm) * (1024 // bn), 8, split_k)](
+        codes, weight, partial, rows, 8, 1024, 4096, bm, bn, bk, split_k,
+        num_warps=4, num_stages=1, matrix_instr_nonkdim=16,
+    )
+    z_q = torch.empty((rows, 8192), dtype=torch.int8, device=x.device)
+    z_s = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
+    _grouped_int8_splitk_s2_quant[(rows,)](
+        partial, scales, scale, z_q, z_s, rows, 8, 1024, split_k,
+        num_warps=8, num_stages=1,
+    )
+    return z_q, z_s
+
+
 def grouped_projection(x, weight, scale):
     from lightop.quant import per_token_quant_int8
 
     rows, groups, width = x.shape
     rank = weight.shape[0] // groups
+    if _decode_wo_a_eligible(x, weight, scale):
+        bm = 16 if rows <= 16 else 32 if rows <= 32 else 64
+        codes = torch.empty((rows * 8, 4096), dtype=torch.int8, device=x.device)
+        scales = torch.empty((rows * 8,), dtype=torch.float32, device=x.device)
+        _fast_in_quant_int8[(rows * 8,)](x, codes, scales, 4096, 4096, num_warps=4, num_stages=1)
+        result = x.new_empty((rows, 8, 1024))
+        if rows <= 16:
+            split_k, bn, bk = 2, 128, 256
+            partial = torch.empty((split_k, rows, 8192), dtype=torch.int32, device=x.device)
+            _grouped_int8_splitk_s1[(triton.cdiv(rows, bm) * (1024 // bn), 8, split_k)](
+                codes, weight, partial, rows, 8, 1024, 4096, bm, bn, bk, split_k,
+                num_warps=4, num_stages=1, matrix_instr_nonkdim=16,
+            )
+            _grouped_int8_splitk_s2_bf16[(rows, 1024 // 256, 8)](
+                partial, scales, scale, result, rows, 8, 1024, split_k, 256,
+                num_warps=4, num_stages=1,
+            )
+        else:
+            _grouped_int8_decode_sk1[(triton.cdiv(rows, bm), 1024 // 64, 8)](
+                codes, weight, scales, scale, result, rows, 8, 1024, 4096, bm, 64, 256,
+                num_warps=4, num_stages=2, matrix_instr_nonkdim=16,
+            )
+        return result
     result = x.new_empty((rows, groups, rank))
     if rows:
         codes, scales = per_token_quant_int8(x.reshape(rows * groups, width).contiguous())
