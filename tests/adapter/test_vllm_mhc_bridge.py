@@ -669,7 +669,7 @@ def test_delayed_wrapper_uses_dense_weight_not_optional_packed_cache(packed, rou
         mhc=SimpleNamespace(MHCPreDelayedOp=Base),
         torch=SimpleNamespace(ops=SimpleNamespace(vllm=SimpleNamespace(
             hcu_adapter_mhc_delayed=op, hcu_adapter_mhc_boundary=op,
-            hcu_adapter_mhc_mega_seam=op))),
+            hcu_adapter_mhc_boundary_pre=op, hcu_adapter_mhc_mega_seam=op))),
         _failure="latched provider failure" if latched else None,
         MhcCompatibilityError=module.MhcCompatibilityError,
         mega=SimpleNamespace(supported=supported) if route.startswith("mega") else None,
@@ -679,6 +679,7 @@ def test_delayed_wrapper_uses_dense_weight_not_optional_packed_cache(packed, rou
         provider=SimpleNamespace(project=object(), tilelang_enabled=True,
                                  tilelang_pre=object()),
         boundary_supported=boundary_supported,
+        runtime=SimpleNamespace(_norm=lambda layer, w, eps: layer),
         require_healthy=lambda: pytest.fail("forward must not resolve startup policy"),
     )
     exec(compile(ast.Module(body=[cls], type_ignores=[]), "<delayed-wrapper>", "exec"),
@@ -699,13 +700,102 @@ def test_delayed_wrapper_uses_dense_weight_not_optional_packed_cache(packed, rou
         assert not captured and not predicates and not post_calls and not health_calls
         return
     output = invoke()
+    mega_direct = route in ("mega", "mega_boundary_large")
     fast_path = route in ("boundary", "mega", "mega_boundary", "mega_boundary_large")
-    assert output == (result if fast_path else (residual, *result))
+    assert output == (result if mega_direct else (residual, *result))
     assert len(captured) == 1
     assert captured[0][0] is residual
-    assert captured[0][4 if route in ("boundary", "mega_boundary") else 1] is dense_fn
+    assert captured[0][1] is dense_fn
     assert post_calls == ([] if fast_path else [residual])
     assert health_calls == ([mega_provider] if route in ("mega_fallback", "mega_boundary") else [])
     for args in captured + predicates:
         if packed is not None:
             assert all(value is not packed for value in args)
+
+
+@pytest.mark.parametrize("m,sublayer_out,expected_op", [
+    (64, None, "boundary_pre"),
+    (64, object(), "boundary"),
+    (65, object(), "mega_norm"),
+    (128, object(), "mega_norm"),
+])
+def test_delayed_wrapper_norm_weight_routes_m_le_64_to_boundary_and_gt_64_to_mega(
+        m, sublayer_out, expected_op):
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path(module.__file__).read_text())
+    parent = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "_declare_aiter")
+    cls = next(n for n in parent.body if isinstance(n, ast.ClassDef)
+               and n.name == "HcuMHCPreDelayedOp")
+    calls = []
+    out_layer = object()
+    normed_layer = object()
+
+    class FakeTensor:
+        def __init__(self, shape):
+            self.shape = shape
+            self.is_cuda = True
+            self.device = "cuda:0"
+            self.dtype = "bf16"
+            self.ndim = len(shape)
+
+        def is_contiguous(self):
+            return True
+
+    def make_op(tag):
+        def _op(*args):
+            calls.append((tag, args))
+            if tag == "boundary_pre":
+                return ("p", "c", out_layer, "pre")
+            return ("upd", "p", "c", out_layer, "pre")
+        return _op
+
+    class Base:
+        def _maybe_post(self, residual, sub_out, post_mix, comb_mix):
+            return residual
+
+    namespace = dict(
+        mhc=SimpleNamespace(MHCPreDelayedOp=Base),
+        torch=SimpleNamespace(
+            Tensor=FakeTensor,
+            ops=SimpleNamespace(vllm=SimpleNamespace(
+                hcu_adapter_mhc_delayed=make_op("delayed"),
+                hcu_adapter_mhc_boundary=make_op("boundary"),
+                hcu_adapter_mhc_boundary_pre=make_op("boundary_pre"),
+                hcu_adapter_mhc_mega_seam=make_op("mega"),
+            )),
+        ),
+        _failure=None,
+        MhcCompatibilityError=module.MhcCompatibilityError,
+        mega=SimpleNamespace(supported=lambda *args: args[6] is None and args[7] is not None),
+        mega_provider=object(),
+        mega_requires_pcp=False,
+        _check_dispatch_provider=lambda *_: None,
+        split_k="auto",
+        provider=SimpleNamespace(project=object(), tilelang_enabled=True,
+                                 tilelang_pre=object()),
+        boundary_supported=lambda *args: True,
+        runtime=SimpleNamespace(_norm=lambda layer, w, eps: (calls.append(("norm", (layer, w, eps))) or normed_layer)),
+    )
+    exec(compile(ast.Module(body=[cls], type_ignores=[]), "<delayed-norm-wrapper>", "exec"),
+         namespace)
+    residual = FakeTensor((m, 4, 5120))
+    norm_weight = FakeTensor((5120,))
+    dense_fn, scale, base, pre_mix, post_mix, comb_mix = (object() for _ in range(6))
+
+    output = namespace["HcuMHCPreDelayedOp"]().forward_hip(
+        residual, dense_fn, scale, base, 1e-20, 1e-6, 1e-6, 2.0, 20,
+        pre_mix=pre_mix, norm_weight=norm_weight, norm_eps=1e-6,
+        sublayer_out=sublayer_out, post_layer_mix=post_mix, comb_res_mix=comb_mix,
+    )
+    if expected_op == "boundary_pre":
+        assert [c[0] for c in calls] == ["boundary_pre"]
+        assert output == (residual, "p", "c", out_layer, "pre")
+    elif expected_op == "boundary":
+        assert [c[0] for c in calls] == ["boundary"]
+        assert output == ("upd", "p", "c", out_layer, "pre")
+    else:
+        assert [c[0] for c in calls] == ["mega", "norm"]
+        assert output == ("upd", "p", "c", normed_layer, "pre")

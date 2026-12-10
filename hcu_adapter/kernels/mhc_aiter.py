@@ -438,18 +438,19 @@ class MhcAiterRuntime:
         normed = self._norm(layer, norm_weight, norm_eps)
         return post, comb, normed, next_pre
 
-    def boundary(self, residual, fn, scale, base, previous, x, post_in, comb_in,
-                 rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat, *,
-                 norm_weight=None, norm_eps=1e-6):
-        """Fused 2-launch mHC boundary with optional exact RMSNorm and INT8."""
+    def _run_boundary(self, residual, fn, scale, base, previous, x, post_in, comb_in,
+                      rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat, *,
+                      norm_weight=None, norm_eps=1e-6):
         splits = select_splits(residual.shape[0], residual.shape[1],
                                residual.shape[2], self.split_k)
         use_fused = (x is None or splits > 1 or 0 < residual.shape[0] <= 256)
         if not use_fused:
             updated = self.post(x, residual, post_in, comb_in)
-            return updated, *self.delayed(updated, fn, scale, base, rms_eps,
+            post, comb, out_layer, pre = self.delayed(
+                updated, fn, scale, base, rms_eps,
                 pre_eps, sinkhorn_eps, post_mult, repeat, pre_mix=previous,
                 norm_weight=norm_weight, norm_eps=norm_eps)
+            return updated, post, comb, out_layer, pre
         from hcu_adapter import rms_int8_scope as scope
         from .mhc_boundary_triton import boundary_with_norm
         emit_int8 = (norm_weight is not None and scope.active()
@@ -462,6 +463,28 @@ class MhcAiterRuntime:
         if q_out is not None and q_scales is not None and scope.active():
             scope.publish(out_layer, q_out, q_scales)
         return updated, post, comb, out_layer, pre
+
+    def boundary(self, residual, fn, scale, base, previous, x, post_in, comb_in,
+                 rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat, *,
+                 norm_weight=None, norm_eps=1e-6):
+        """Fused 2-launch mHC boundary with optional exact RMSNorm and INT8."""
+        updated, post, comb, out_layer, pre = self._run_boundary(
+            residual, fn, scale, base, previous, x, post_in, comb_in,
+            rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat,
+            norm_weight=norm_weight, norm_eps=norm_eps)
+        return (residual if updated is None else updated), post, comb, out_layer, pre
+
+    def boundary_pre(self, residual, fn, scale, base, previous,
+                     rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat, *,
+                     norm_weight=None, norm_eps=1e-6):
+        """Non-aliasing Stage-1/2 boundary when sublayer_out is None."""
+        updated, post, comb, out_layer, pre = self._run_boundary(
+            residual, fn, scale, base, previous, None, None, None,
+            rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat,
+            norm_weight=norm_weight, norm_eps=norm_eps)
+        if updated is not None:
+            raise RuntimeError('boundary_pre expected x=None without updated residual')
+        return post, comb, out_layer, pre
 
     def fused(self, x, residual, post_layer_mix, comb_res_mix, fn, hc_scale,
               hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value,

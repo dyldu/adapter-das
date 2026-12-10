@@ -51,7 +51,11 @@ def _tensor_id_key(tensors, extra_fields):
         if t is None:
             key.append(None)
         else:
-            key.append((id(t), t.data_ptr(), tuple(t.shape), tuple(t.stride())))
+            try:
+                version = t._version
+            except RuntimeError:
+                version = None
+            key.append((id(t), t.data_ptr(), tuple(t.shape), tuple(t.stride()), version))
     return tuple(key) + extra_fields
 
 

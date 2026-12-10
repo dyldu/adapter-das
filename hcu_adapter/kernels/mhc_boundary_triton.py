@@ -18,44 +18,119 @@ _LOG = logging.getLogger('hcu.adapter')
 _PACKED_FN_CACHE = {}
 
 
+def _pack_dense_fn(fn, block_k=32):
+    slices = 5120 // block_k
+    padded = torch.zeros((32, 4, slices, block_k), dtype=torch.float32, device=fn.device)
+    padded[:24] = fn.view(24, 4, slices, block_k)
+    return padded.permute(2, 1, 3, 0).contiguous()
+
+
+def _alloc_packed_fn(fn, block_k=32):
+    slices = 5120 // block_k
+    with torch.inference_mode(False):
+        with torch.no_grad():
+            return torch.empty((slices, 4, block_k, 32), dtype=torch.float32, device=fn.device)
+
+
+def _fn_matches_cache(fn, block_k, packed):
+    if not isinstance(fn, torch.Tensor):
+        return False
+    slices = 5120 // block_k
+    return (tuple(fn.shape) == (24, 20480)
+            and fn.dtype == torch.float32
+            and fn.is_cuda
+            and tuple(packed.shape) == (slices, 4, block_k, 32)
+            and packed.dtype == torch.float32
+            and packed.device == fn.device)
+
+
+def _refresh_cached_weights(*, mark_dirty):
+    for key, entry in list(_PACKED_FN_CACHE.items()):
+        ref, _version, _dirty, (packed, _event, _stream_id) = entry
+        fn = ref()
+        block_k = key[1]
+        if fn is None or not _fn_matches_cache(fn, block_k, packed):
+            _PACKED_FN_CACHE.pop(key, None)
+            continue
+        try:
+            version = fn._version
+        except RuntimeError:
+            _PACKED_FN_CACHE.pop(key, None)
+            continue
+        if torch.cuda.is_current_stream_capturing():
+            entry[2] = True
+            continue
+        stream = torch.cuda.current_stream(fn.device)
+        with torch.inference_mode():
+            packed.copy_(_pack_dense_fn(fn, block_k))
+        event = torch.cuda.Event()
+        event.record(stream)
+        entry[1] = version
+        entry[2] = mark_dirty
+        entry[3] = (packed, event, stream.cuda_stream)
+
+
 def invalidate_packed_weights():
-    """Discard cached packed fn tensors before an in-place weight mutation."""
-    _PACKED_FN_CACHE.clear()
+    """Refresh live cached packed fn tensors in-place before an in-place mutation."""
+    _refresh_cached_weights(mark_dirty=True)
+
+
+def refresh_packed_weights():
+    """Refresh live cached packed fn tensors in-place after weight mutation completes."""
+    _refresh_cached_weights(mark_dirty=False)
 
 
 def _pack_fn(fn, block_k=32):
     """Pack dense fn [24, 20480] FP32 -> [5120 // block_k, 4, block_k, 32] FP32.
 
-    Keyed by (id(fn), block_k) with version-counter verification and weakref
-    cleanup. If a tensor has no version counter or stream capture is active
-    without a cached entry, pack directly without caching to keep graphs safe.
+    Keyed by (id(fn), block_k) with version-counter + dirty-flag verification
+    and weakref cleanup. When fn._version advances or weights are invalidated,
+    refresh the existing cached buffer in-place via .copy_() so already-captured
+    HIP graphs continue reading updated weights at the same device address.
+    If a tensor has no version counter, shape/device changes, or stream capture
+    is active without a cached entry, pack cleanly without stale cache hits.
     """
-    slices = 5120 // block_k
+    key = (id(fn), block_k)
     stream = torch.cuda.current_stream(fn.device)
     try:
         version = fn._version
     except RuntimeError:
-        padded = torch.zeros((32, 4, slices, block_k), dtype=torch.float32, device=fn.device)
-        padded[:24] = fn.view(24, 4, slices, block_k)
-        return padded.permute(2, 1, 3, 0).contiguous()
+        _PACKED_FN_CACHE.pop(key, None)
+        return _pack_dense_fn(fn, block_k)
 
-    key = (id(fn), block_k)
     entry = _PACKED_FN_CACHE.get(key)
-    if entry is not None and entry[0]() is fn and entry[1] == version:
-        packed, event, stream_id = entry[2]
-        if stream.cuda_stream != stream_id:
-            stream.wait_event(event)
-            packed.record_stream(stream)
-        return packed
+    if entry is not None:
+        ref, cached_version, dirty, (packed, event, stream_id) = entry
+        if ref() is fn and _fn_matches_cache(fn, block_k, packed):
+            if cached_version != version or dirty:
+                with torch.inference_mode():
+                    packed.copy_(_pack_dense_fn(fn, block_k))
+                entry[1] = version
+                entry[2] = False
+                if not torch.cuda.is_current_stream_capturing():
+                    event = torch.cuda.Event()
+                    event.record(stream)
+                    entry[3] = (packed, event, stream.cuda_stream)
+                    stream_id = stream.cuda_stream
+            if not torch.cuda.is_current_stream_capturing() and stream.cuda_stream != stream_id:
+                stream.wait_event(event)
+                packed.record_stream(stream)
+            return packed
+        _PACKED_FN_CACHE.pop(key, None)
 
-    padded = torch.zeros((32, 4, slices, block_k), dtype=torch.float32, device=fn.device)
-    padded[:24] = fn.view(24, 4, slices, block_k)
-    packed = padded.permute(2, 1, 3, 0).contiguous()
-    if not torch.cuda.is_current_stream_capturing():
-        event = torch.cuda.Event()
-        event.record(stream)
-        ref = weakref.ref(fn, lambda _r: _PACKED_FN_CACHE.pop(key, None))
-        _PACKED_FN_CACHE[key] = (ref, version, (packed, event, stream.cuda_stream))
+    if torch.cuda.is_current_stream_capturing():
+        return _pack_dense_fn(fn, block_k)
+    packed = _alloc_packed_fn(fn, block_k)
+    with torch.inference_mode():
+        packed.copy_(_pack_dense_fn(fn, block_k))
+    event = torch.cuda.Event()
+    event.record(stream)
+    ref = weakref.ref(
+        fn,
+        lambda r, k=key: _PACKED_FN_CACHE.pop(k, None)
+        if (_PACKED_FN_CACHE.get(k) or (None,))[0] is r else None,
+    )
+    _PACKED_FN_CACHE[key] = [ref, version, False, (packed, event, stream.cuda_stream)]
     return packed
 
 
@@ -65,9 +140,15 @@ def stage2_lightop_available(device=None):
         return None
     try:
         from lightop.attention.mhc import mhc_stage2_dual, supports_mhc_stage2_dual
-    except ImportError:
-        return None
-    if not supports_mhc_stage2_dual(device):
+        if not supports_mhc_stage2_dual(device):
+            return None
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except (ImportError, OSError, RuntimeError) as error:
+        _LOG.warning(
+            'LightOp mhc_stage2_dual capability probe failed, falling back: %s',
+            error,
+        )
         return None
     return mhc_stage2_dual
 
@@ -369,36 +450,42 @@ def _boundary_partials_packed(
 
 @torch.inference_mode()
 def boundary_with_norm(residual, fn, scale, base, previous, x=None, post_in=None, comb_in=None,
-                       rms_eps=1.e-20, *, norm_weight=None, norm_eps=1e-6,
+                       rms_eps=1.e-20, *, block_k=32, warps=None,
+                       norm_weight=None, norm_eps=1e-6,
                        emit_int8=False, post_mult=2.0, eps=1e-6, repeat=20):
     """Fused 2-launch mHC boundary + exact RMSNorm + dynamic INT8.
 
     Returns (updated, post, comb, layer_or_normed, pre, q_out, q_scales).
+    When has_post is False (x is None), updated is None so callers can keep
+    custom ops non-aliasing without returning input residual directly.
     When norm_weight is None, q_out and q_scales are None and layer_or_normed is
     the unnormalized BF16 collapse. When norm_weight is provided, Stage 2 runs
     LightOp mhc_stage2_dual (concurrent exact hipcub::BlockReduce RMSNorm/INT8
     and DPP4 Sinkhorn), or cleanly falls back to Triton _mix_reduce + rms_int8_cpp /
-    rms_norm when HCU_MHC_STAGE2_LIGHTOP=0 or LightOp is unavailable/unsupported.
+    rms_norm when HCU_MHC_STAGE2_LIGHTOP=0, slices not in (80, 160), or LightOp
+    is unavailable/unsupported.
     """
     m, hc, h = residual.shape
     has_post = x is not None
     has_combine = previous is not None
 
-    block_k = 32
     slices = h // block_k
     if m <= 48:
-        block_m, warps = 16, 2
+        block_m, default_warps = 16, 2
     elif m <= 64:
-        block_m, warps = 32, 4
+        block_m, default_warps = 32, 4
     else:
-        block_m, warps = 64, 4
+        block_m, default_warps = 64, 4
+    if warps is None:
+        warps = default_warps
 
     fn_packed = _pack_fn(fn, block_k)
     mix = torch.empty((slices, m, 24), device=residual.device, dtype=torch.float32)
     square = torch.empty((slices, m), device=residual.device, dtype=torch.float32)
-    updated = torch.empty_like(residual) if has_post else residual
-    layer = (torch.empty((m, h), device=residual.device, dtype=torch.bfloat16)
-             if has_combine else updated)
+    updated = torch.empty_like(residual) if has_post else None
+    res_out_arg = updated if has_post else residual
+    layer_buf = (torch.empty((m, h), device=residual.device, dtype=torch.bfloat16)
+                 if has_combine else res_out_arg)
 
     _boundary_partials_packed[(triton.cdiv(m, block_m), slices)](
         x if has_post else residual,
@@ -407,8 +494,8 @@ def boundary_with_norm(residual, fn, scale, base, previous, x=None, post_in=None
         comb_in if has_post else square,
         previous if has_combine else square,
         fn_packed,
-        updated,
-        layer,
+        res_out_arg,
+        layer_buf,
         mix,
         square,
         m,
@@ -427,10 +514,13 @@ def boundary_with_norm(residual, fn, scale, base, previous, x=None, post_in=None
         matrix_instr_nonkdim=16,
         enable_fp_fusion=False,
     )
-    if not has_combine:
-        layer = updated[:, 0].contiguous()
+    layer = layer_buf if has_combine else res_out_arg[:, 0].contiguous()
 
-    stage2_fn = stage2_lightop_available(residual.device)
+    stage2_fn = (
+        stage2_lightop_available(residual.device)
+        if slices in (80, 160)
+        else None
+    )
     if stage2_fn is not None and (
             norm_weight is None
             or (layer.data_ptr() % 16 == 0
@@ -501,6 +591,7 @@ def boundary(residual, fn, scale, base, previous, x=None, post_in=None, comb_in=
     assert all(value.device == residual.device and value.is_contiguous() for value in tensors)
     updated, post, comb, layer, pre, _, _ = boundary_with_norm(
         residual, fn, scale, base, previous, x, post_in, comb_in, rms_eps,
+        block_k=block_k, warps=warps,
         post_mult=post_mult, eps=eps, repeat=repeat,
     )
-    return updated, post, comb, layer, pre
+    return (residual if updated is None else updated), post, comb, layer, pre

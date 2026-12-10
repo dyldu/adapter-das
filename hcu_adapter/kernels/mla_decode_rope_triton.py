@@ -6,7 +6,6 @@ import logging
 import os
 
 import torch
-from hcu_adapter.operator_contracts import supports_operator_contract
 
 try:
     import triton
@@ -44,9 +43,7 @@ def _native_matches(device):
     if not all(callable(entry) for entry in entries):
         return False
     key = (os.getpid(), device, *entries)
-    if key in _qualified_inverse_rope:
-        return True
-    return supports_operator_contract(native, 'mla_bf16_inverse_rope')
+    return key in _qualified_inverse_rope
 
 
 def _selected_fma_mode(device):

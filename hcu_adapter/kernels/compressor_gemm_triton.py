@@ -6,6 +6,8 @@ Replaces rocBLAS BSS MT128x128x32 (GSU1, ~81-95 us on gfx938) on
 (M, 5120) @ (N, 5120)^T -> FP32 (N in {512, 1024}, M <= 256) with a
 deterministic 2-stage Split-K Triton GEMM (~13.8-16.3 us at M=30, 5.0-5.9x).
 """
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -54,9 +56,21 @@ def _splitk_reduce_fp32_kernel(
     tl.store(C_ptr + pid_m * N + offs_n, acc)
 
 
+def _batch_invariant_enabled():
+    try:
+        import vllm.envs as envs
+        if getattr(envs, 'VLLM_BATCH_INVARIANT', False):
+            return True
+    except ImportError:
+        pass
+    raw = os.getenv('VLLM_BATCH_INVARIANT', '0').strip().lower()
+    return raw not in ('', '0', 'false', 'no', 'off')
+
+
 def supported(x, weight):
     """Admit gfx938 Decode compressor shapes (M <= 256, K=5120, N in {512, 1024})."""
-    if (not isinstance(x, torch.Tensor) or not isinstance(weight, torch.Tensor)
+    if (_batch_invariant_enabled()
+            or not isinstance(x, torch.Tensor) or not isinstance(weight, torch.Tensor)
             or torch.is_grad_enabled() or torch.is_autocast_enabled('cuda')
             or x.ndim != 2 or weight.ndim != 2
             or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16
