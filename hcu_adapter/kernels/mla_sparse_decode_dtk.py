@@ -8,12 +8,51 @@ BF16 gather and no numerical reference implementation are used in production.
 """
 from __future__ import annotations
 
+import os
 import torch
 
 from hcu_adapter.infra.hcu_env import enabled
 
 
 SUPPORTED_ARCHES = frozenset({'gfx936', 'gfx938'})
+_STEP_HOIST_ENV = "HCU_MLA_STEP_HOIST"
+
+
+def _step_cache():
+    """Return a dict scoped strictly to the active vLLM forward_context, or None.
+
+    The dict is stored on the current forward_context instance and holds strong
+    references to all keyed input tensors so Python cannot recycle an object id
+    within a step or CUDA Graph capture. When the forward_context exits, the
+    dict is released automatically (zero cross-step leakage).
+    """
+    if os.environ.get(_STEP_HOIST_ENV, '1') == '0':
+        return None
+    try:
+        from vllm.forward_context import get_forward_context, is_forward_context_available
+        if not is_forward_context_available():
+            return None
+        ctx = get_forward_context()
+    except Exception:
+        return None
+    cache = getattr(ctx, '_hcu_mla_decode_step_cache', None)
+    if cache is None:
+        cache = {'sel': {}, 'plan': {}, 'refs': []}
+        try:
+            setattr(ctx, '_hcu_mla_decode_step_cache', cache)
+        except (AttributeError, TypeError):
+            return None
+    return cache
+
+
+def _tensor_id_key(tensors, extra_fields):
+    key = []
+    for t in tensors:
+        if t is None:
+            key.append(None)
+        else:
+            key.append((id(t), t.data_ptr(), tuple(t.shape), tuple(t.stride())))
+    return tuple(key) + extra_fields
 
 
 def _supported_device(q):
@@ -147,33 +186,79 @@ def try_decode(*, q, kv_cache, swa_k_cache, swa_only, topk_indices, topk_lens,
           or output.device != q.device or output.stride(-1) != 1):
         return None
 
-    paired = None
-    if not swa_only and enabled(_FUSED_SELECTORS_ENV):
-        from .mla_selector_pair_triton import try_selector_banks
-        paired = try_selector_banks(
-            (swa_indices, swa_lens, swa_ragged_indices, swa_ragged_indptr),
-            (topk_indices, topk_lens, topk_ragged_indices, topk_ragged_indptr),
-            rows, swa_k_cache.shape[0] * swa_k_cache.shape[1],
-            kv_cache.shape[0] * kv_cache.shape[1])
-    if paired is not None:
-        (main_ids, main_lens), (extra_ids, extra_lens) = paired
+    step_cache = _step_cache()
+    main_slots = swa_k_cache.shape[0] * swa_k_cache.shape[1]
+    extra_slots = 0 if swa_only else kv_cache.shape[0] * kv_cache.shape[1]
+    main_t = (swa_indices, swa_lens, swa_ragged_indices, swa_ragged_indptr)
+    extra_t = (topk_indices, topk_lens, topk_ragged_indices, topk_ragged_indptr)
+    main_key = _tensor_id_key(main_t, (rows, main_slots)) if step_cache is not None else None
+    extra_key = (_tensor_id_key(extra_t, (rows, extra_slots))
+                 if (step_cache is not None and not swa_only) else None)
+
+    cached_main = step_cache['sel'].get(main_key) if step_cache is not None else None
+    cached_extra = (step_cache['sel'].get(extra_key)
+                    if (step_cache is not None and not swa_only) else None)
+
+    if cached_main is not None and (swa_only or cached_extra is not None):
+        main_ids, main_lens = cached_main
+        extra_ids, extra_lens = (None, None) if swa_only else cached_extra
+    elif cached_main is not None and not swa_only:
+        # SWA selectors already computed once this step; compact only the new TopK bank.
+        main_ids, main_lens = cached_main
+        extra_ids, extra_lens = _selectors(topk_indices, topk_lens, topk_ragged_indices,
+            topk_ragged_indptr, rows, extra_slots)
+        step_cache['sel'][extra_key] = (extra_ids, extra_lens)
+        step_cache['refs'].append(extra_t)
     else:
-        main_ids, main_lens = _selectors(swa_indices, swa_lens, swa_ragged_indices,
-            swa_ragged_indptr, rows, swa_k_cache.shape[0] * swa_k_cache.shape[1])
-        extra_ids, extra_lens = None, None
-        if not swa_only:
-            extra_ids, extra_lens = _selectors(topk_indices, topk_lens, topk_ragged_indices,
-                topk_ragged_indptr, rows, kv_cache.shape[0] * kv_cache.shape[1])
+        paired = None
+        if not swa_only and cached_extra is None and enabled(_FUSED_SELECTORS_ENV):
+            from .mla_selector_pair_triton import try_selector_banks
+            paired = try_selector_banks(main_t, extra_t, rows, main_slots, extra_slots)
+        if paired is not None:
+            (main_ids, main_lens), (extra_ids, extra_lens) = paired
+        else:
+            main_ids, main_lens = _selectors(swa_indices, swa_lens, swa_ragged_indices,
+                swa_ragged_indptr, rows, main_slots)
+            if swa_only:
+                extra_ids, extra_lens = None, None
+            elif cached_extra is not None:
+                extra_ids, extra_lens = cached_extra
+            else:
+                extra_ids, extra_lens = _selectors(topk_indices, topk_lens, topk_ragged_indices,
+                    topk_ragged_indptr, rows, extra_slots)
+        if step_cache is not None:
+            step_cache['sel'][main_key] = (main_ids, main_lens)
+            step_cache['refs'].append(main_t)
+            if not swa_only and cached_extra is None:
+                step_cache['sel'][extra_key] = (extra_ids, extra_lens)
+                step_cache['refs'].append(extra_t)
     # DTK D512 native decode consumes H64/H128. Pad queries/sinks only, so TP
     # slices (H4/H8/H16/...) use the same packed cache without any KV gather.
     native_heads = 64 if heads <= 64 else 128
     from .mla_decode_io_triton import native_query_and_sink, try_mask_copy
     queries, sink = native_query_and_sink(q, attn_sink, native_heads)
     from .mla_native_plan_triton import prepare_native_plan
-    metadata = prepare_native_plan(main_lens, extra_lens, native_heads,
-        main_ids.shape[-1], 0 if extra_ids is None else extra_ids.shape[-1],
-        provider, metadata_factory,
-        (swa_k_cache.shape[1], 0 if swa_only else kv_cache.shape[1]))
+    main_width = main_ids.shape[-1]
+    extra_width = 0 if extra_ids is None else extra_ids.shape[-1]
+    cache_blocks = (swa_k_cache.shape[1], 0 if swa_only else kv_cache.shape[1])
+    metadata = None
+    plan_key = None
+    if step_cache is not None:
+        plan_key = _tensor_id_key(
+            (main_lens, extra_lens),
+            (native_heads, main_width, extra_width, cache_blocks, id(provider), id(metadata_factory)))
+        cached_plan = step_cache['plan'].get(plan_key)
+        if cached_plan is not None:
+            metadata = metadata_factory()[0]
+            metadata.tile_scheduler_metadata, metadata.num_splits = cached_plan
+    if metadata is None:
+        metadata = prepare_native_plan(main_lens, extra_lens, native_heads,
+            main_width, extra_width, provider, metadata_factory, cache_blocks)
+        if (step_cache is not None
+                and isinstance(getattr(metadata, 'tile_scheduler_metadata', None), torch.Tensor)
+                and isinstance(getattr(metadata, 'num_splits', None), torch.Tensor)):
+            step_cache['plan'][plan_key] = (metadata.tile_scheduler_metadata, metadata.num_splits)
+            step_cache['refs'].append((main_lens, extra_lens))
     result, _ = provider(q=queries, k_cache=swa_k_cache.unsqueeze(-2),
         block_table=None, cache_seqlens=None, head_dim_v=512,
         tile_scheduler_metadata=metadata, softmax_scale=scale,
