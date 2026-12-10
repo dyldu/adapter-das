@@ -98,10 +98,6 @@ def install() -> bool:
     from hcu_adapter.kernels.scaled_mm_lightop import scaled_mm, supported
     from hcu_adapter.kernels.fp8_scaled_mm_cpp import try_scaled_mm
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm as try_int8_scaled_mm
-    from hcu_adapter.kernels.int8_hip_gemm import (
-        try_hip_scaled_mm,
-        warmup as warmup_hip_scaled_mm,
-    )
 
     architecture = detection.architecture
     native_warmed_devices = set()
@@ -115,31 +111,23 @@ def install() -> bool:
             # The vendor handle and capture predicate both follow the tensor device.
             with torch.cuda.device(A.device):
                 if A.dtype == torch.int8 and architecture == 'gfx938':
-                    if out_dtype == torch.bfloat16:
-                        if isinstance(A, torch.Tensor) and not torch.cuda.is_current_stream_capturing():
-                            warmup_hip_scaled_mm()
+                    if out_dtype == torch.bfloat16 and bias is None:
                         sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()
                         sb = Bs.reshape(-1, 1).expand(B.shape[1], 1).contiguous()
-                        w_nk = B.t()
-                        if 1 <= A.shape[0] <= 48:
-                            optimized = try_hip_scaled_mm(A, w_nk, sa, sb, bias=bias)
-                            if optimized is not None:
-                                return optimized
-                        if bias is None:
-                            capture_group = (
-                                _piecewise_capture_group()
-                                if torch.cuda.is_current_stream_capturing()
-                                else 0
+                        capture_group = (
+                            _piecewise_capture_group()
+                            if torch.cuda.is_current_stream_capturing()
+                            else 0
+                        )
+                        optimized = (
+                            try_int8_scaled_mm(
+                                A, B.t(), sa, sb, capture_group=capture_group
                             )
-                            optimized = (
-                                try_int8_scaled_mm(
-                                    A, w_nk, sa, sb, capture_group=capture_group
-                                )
-                                if capture_group
-                                else try_int8_scaled_mm(A, w_nk, sa, sb)
-                            )
-                            if optimized is not None:
-                                return optimized
+                            if capture_group
+                            else try_int8_scaled_mm(A, B.t(), sa, sb)
+                        )
+                        if optimized is not None:
+                            return optimized
                     # Never enter the installed legacy INT8 dispatch on a miss:
                     # it can report success with unwritten output. Qualification
                     # and official fallback cover all shapes without a blacklist.
