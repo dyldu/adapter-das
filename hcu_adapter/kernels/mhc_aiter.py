@@ -259,7 +259,22 @@ class MhcAiterRuntime:
                           and 'use_tf32' in provider.parameters_of('mhc_pre'))
 
     def _norm(self, layer, weight, eps):
-        return self.rms_norm(layer, weight, eps) if weight is not None and layer.numel() else layer
+        if weight is None or not layer.numel():
+            return layer
+        from hcu_adapter import rms_int8_scope as scope
+        if scope.active() and scope.supported(layer, weight, eps):
+            try:
+                from .rms_int8_cpp import module as rms_int8_mod
+                fused = getattr(rms_int8_mod(), 'apply', None)
+            except torch.cuda.OutOfMemoryError:
+                raise
+            except Exception:
+                fused = None
+            if callable(fused):
+                y, codes, scales = fused(layer, weight, float(eps))
+                scope.publish(y, codes, scales)
+                return y
+        return self.rms_norm(layer, weight, eps)
 
     @staticmethod
     def _empty_pre(residual):
@@ -424,23 +439,29 @@ class MhcAiterRuntime:
         return post, comb, normed, next_pre
 
     def boundary(self, residual, fn, scale, base, previous, x, post_in, comb_in,
-                 rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat):
-        """Keep native projection arithmetic when its reduction is unsplit.
-
-        The combined partial-reduction kernel matches the split projection
-        contract. An unsplit native projection uses a different sum order;
-        retain that projection and the optimized Post for those calls.
-        Neither route limits the number of token rows.
-        """
+                 rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat, *,
+                 norm_weight=None, norm_eps=1e-6):
+        """Fused 2-launch mHC boundary with optional exact RMSNorm and INT8."""
         splits = select_splits(residual.shape[0], residual.shape[1],
                                residual.shape[2], self.split_k)
-        if splits == 1:
+        use_fused = (x is None or splits > 1 or 0 < residual.shape[0] <= 256)
+        if not use_fused:
             updated = self.post(x, residual, post_in, comb_in)
             return updated, *self.delayed(updated, fn, scale, base, rms_eps,
-                pre_eps, sinkhorn_eps, post_mult, repeat, pre_mix=previous)
-        from .mhc_boundary_triton import boundary
-        return boundary(residual, fn, scale, base, previous, x, post_in, comb_in,
-                        rms_eps, eps=pre_eps, post_mult=post_mult, repeat=repeat)
+                pre_eps, sinkhorn_eps, post_mult, repeat, pre_mix=previous,
+                norm_weight=norm_weight, norm_eps=norm_eps)
+        from hcu_adapter import rms_int8_scope as scope
+        from .mhc_boundary_triton import boundary_with_norm
+        emit_int8 = (norm_weight is not None and scope.active()
+                     and residual.shape[2] == 5120
+                     and norm_weight.dtype == torch.bfloat16)
+        updated, post, comb, out_layer, pre, q_out, q_scales = boundary_with_norm(
+            residual, fn, scale, base, previous, x, post_in, comb_in,
+            rms_eps, norm_weight=norm_weight, norm_eps=norm_eps,
+            emit_int8=emit_int8, post_mult=post_mult, eps=pre_eps, repeat=repeat)
+        if q_out is not None and q_scales is not None and scope.active():
+            scope.publish(out_layer, q_out, q_scales)
+        return updated, post, comb, out_layer, pre
 
     def fused(self, x, residual, post_layer_mix, comb_res_mix, fn, hc_scale,
               hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value,

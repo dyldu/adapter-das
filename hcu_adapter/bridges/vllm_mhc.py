@@ -222,6 +222,11 @@ def check_graph_providers() -> None:
 
 def prepare_weight_mutation(vllm_config):
     """Protect cached Fn against writes that bypass PyTorch's version counter."""
+    try:
+        from hcu_adapter.kernels.mhc_boundary_triton import invalidate_packed_weights
+        invalidate_packed_weights()
+    except ImportError:
+        pass
     publication = _publication
     if publication is None or publication.mega_runtime is None:
         return
@@ -346,17 +351,18 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *,
              comb_res_mix: torch.Tensor) -> torch.Tensor:
         return execute(runtime.post, x, residual, post_layer_mix, comb_res_mix)
 
-    def boundary(residual: torch.Tensor, sublayer_out: torch.Tensor,
-                 post_layer_mix: torch.Tensor, comb_res_mix: torch.Tensor,
+    def boundary(residual: torch.Tensor, sublayer_out: torch.Tensor | None,
+                 post_layer_mix: torch.Tensor | None, comb_res_mix: torch.Tensor | None,
                  fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor,
                  pre_mix: torch.Tensor | None, norm_weight: torch.Tensor | None,
                  norm_eps: float, rms_eps: float, hc_eps: float, post_mult: float, repeat: int
                  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        updated, post_mix, comb_mix, layer, next_pre = execute(
-            runtime.boundary, residual, fn, hc_scale, hc_base, pre_mix,
-            sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_eps, hc_eps, post_mult, repeat)
-        normed = execute(runtime._norm, layer, norm_weight, norm_eps)
-        return updated, post_mix, comb_mix, normed, next_pre
+        def _run():
+            return runtime.boundary(
+                residual, fn, hc_scale, hc_base, pre_mix,
+                sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_eps, hc_eps,
+                post_mult, repeat, norm_weight=norm_weight, norm_eps=norm_eps)
+        return execute(_run)
 
     def pre_fake(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps,
                  hc_post_mult_value, sinkhorn_repeat, n_splits=1, norm_weight=None, norm_eps=0.0):
@@ -423,6 +429,20 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *,
             if _failure is not None:
                 raise MhcCompatibilityError(_failure)
             use_mega = mega is not None and (not mega_requires_pcp or self._mega_enabled)
+            if (x is None and norm_weight is not None and split_k == 'auto'
+                    and provider.project is not None
+                    and provider.tilelang_enabled and provider.tilelang_pre is not None
+                    and 0 < residual.shape[0] <= 256
+                    and boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
+                        sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
+                        hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
+                        norm_weight, norm_eps)):
+                if use_mega:
+                    _check_dispatch_provider(mega_provider)
+                return torch.ops.vllm.hcu_adapter_mhc_boundary(
+                    residual, sublayer_out, post_layer_mix, comb_res_mix,
+                    fn, hc_scale, hc_base, pre_mix, norm_weight, norm_eps, rms_eps,
+                    hc_pre_eps, hc_post_mult_value, sinkhorn_repeat)
             if use_mega and mega.supported(
                     residual, fn, hc_scale, hc_base, pre_mix, x, norm_weight,
                     sublayer_out, post_layer_mix, comb_res_mix, sinkhorn_repeat):
@@ -451,9 +471,15 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *,
                 _check_dispatch_provider(mega_provider)
             if (x is None and split_k == 'auto' and provider.project is not None
                     and provider.tilelang_enabled and provider.tilelang_pre is not None
-                    and boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
-                        sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
-                        hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)):
+                    and (boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
+                            sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
+                            hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
+                         if norm_weight is None else
+                         (0 < residual.shape[0] <= 256
+                          and boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
+                              sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
+                              hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
+                              norm_weight, norm_eps)))):
                 return torch.ops.vllm.hcu_adapter_mhc_boundary(
                     residual, sublayer_out, post_layer_mix, comb_res_mix,
                     fn, hc_scale, hc_base, pre_mix, norm_weight, norm_eps, rms_eps,
