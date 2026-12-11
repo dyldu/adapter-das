@@ -20,10 +20,11 @@ from .indexer_topk_post_triton import _supported_device
 @triton.jit
 def _embed_quant_int8_kernel(
     token_ids_ptr, w1_ptr, q_out_ptr, s_out_ptr,
+    token_ids_stride,
     R: tl.constexpr,
 ):
     row = tl.program_id(0)
-    tok = tl.load(token_ids_ptr + row).to(tl.int64)
+    tok = tl.load(token_ids_ptr + row.to(tl.int64) * token_ids_stride).to(tl.int64)
     k = tl.arange(0, R)
     x = tl.load(w1_ptr + tok * R + k).to(tl.float32)
     absmax = tl.max(tl.abs(x), axis=0)
@@ -196,7 +197,7 @@ def fused_int8_markov_greedy(
     tile_idx = torch.empty((m, num_tiles), device=base_logits.device, dtype=torch.int32)
 
     _embed_quant_int8_kernel[(m,)](
-        anchor_ids, w1, q_buf, s_buf, R=k, num_warps=4, num_stages=1,
+        anchor_ids, w1, q_buf, s_buf, anchor_ids.stride(0), R=k, num_warps=4, num_stages=1,
     )
     for step in range(n_spec):
         _int8_markov_gemm_argmax_tile[(num_tiles, grid_m)](
@@ -228,10 +229,49 @@ def fused_int8_markov_argmax(
     base_logits: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Single-step fused INT8 Markov GEMM [+ base_logits add] + Online ArgMax."""
+    if (
+        not (
+            isinstance(q_embed, torch.Tensor)
+            and isinstance(w2_q, torch.Tensor)
+            and isinstance(s_embed, torch.Tensor)
+            and isinstance(w2_s, torch.Tensor)
+        )
+        or q_embed.ndim != 2
+        or w2_q.ndim != 2
+        or not (q_embed.is_cuda and w2_q.is_cuda and s_embed.is_cuda and w2_s.is_cuda)
+        or w2_q.device != q_embed.device
+        or s_embed.device != q_embed.device
+        or w2_s.device != q_embed.device
+        or q_embed.dtype != torch.int8
+        or w2_q.dtype != torch.int8
+        or s_embed.dtype != torch.float32
+        or w2_s.dtype != torch.float32
+        or not (
+            q_embed.is_contiguous()
+            and w2_q.is_contiguous()
+            and s_embed.is_contiguous()
+            and w2_s.is_contiguous()
+        )
+    ):
+        raise ValueError("Unsupported inputs for fused_int8_markov_argmax")
     m, k = q_embed.shape
     v = w2_q.shape[0]
-    if not (1 <= m <= 64 and k == 256 and w2_q.shape == (v, k) and 1 <= v <= 262144):
+    if (
+        not (1 <= m <= 64 and k == 256 and w2_q.shape == (v, k) and 1 <= v <= 262144)
+        or s_embed.shape not in ((m,), (m, 1))
+        or w2_s.shape not in ((v,), (v, 1))
+    ):
         raise ValueError("Invalid shapes for fused_int8_markov_argmax")
+    if base_logits is not None and (
+        not isinstance(base_logits, torch.Tensor)
+        or not base_logits.is_cuda
+        or base_logits.device != q_embed.device
+        or base_logits.dtype != torch.bfloat16
+        or base_logits.ndim != 2
+        or base_logits.shape != (m, v)
+        or base_logits.stride(1) != 1
+    ):
+        raise ValueError("Invalid base_logits for fused_int8_markov_argmax")
     bm = 16 if m <= 16 else 32
     bn, bk, num_stages = (128, 128, 1) if m == 1 else (128, 64, 2)
     num_tiles = triton.cdiv(v, bn)

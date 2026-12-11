@@ -60,3 +60,17 @@ these files. No tensor, device scratch, or opaque vendor algorithm is persisted.
 The C ABI helper compiles against `/opt/dtk` with a host C++17 compiler outside
 graph capture. If the toolchain or build cache is unavailable, the bridge uses
 the official provider. Execution errors after admission propagate to the caller.
+
+## TRA-109 review synchronization (2026-12-11)
+
+The Markov embedding gather uses the anchor tensor's actual row stride. The
+single-step argmax entry validates device, dtype, contiguous quantized inputs,
+scale shapes and the BF16 base-logit view before launching. Capture ownership
+already keys retained user objects by both capture ID and graph handle; that
+stronger lifetime contract is retained. Native custom HIP GEMM changes live in
+the separate v4 PR.
+
+Source: `0abba81647979711ea5adabb2bb4c3f3de6402c7` (applicable portions).
+CPU capture/bridge regressions: 40 passed; 34 GPU cases skipped. The added
+strided-anchor device regression needs gfx938 execution. These checks do not
+requalify Graph replay, model accuracy or serving performance.

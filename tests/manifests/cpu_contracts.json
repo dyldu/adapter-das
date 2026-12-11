@@ -49,6 +49,7 @@
   "tests/adapter/test_hcu_env_ar_norm.py",
   "tests/adapter/test_hicache_mla_aot.py",
   "tests/adapter/test_hisparse_host_model.py",
+  "tests/adapter/test_int8_capture_token_lifetime.py",
   "tests/adapter/test_int8_scaled_mm_capture_contract.py",
   "tests/adapter/test_hisparse_numerical_reference.py",
   "tests/adapter/test_hisparse_provider.py",
