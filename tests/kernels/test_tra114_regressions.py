@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import os
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -297,7 +298,12 @@ def test_f007_compressor_gemm_rejects_batch_invariant(monkeypatch):
 
 
 def test_f008_f009_lightop_probe_fallback_oom_and_block_k_warps_forwarding(monkeypatch):
-    import lightop.attention.mhc as lightop_mhc
+    # Capability failures are a CPU dispatch contract. Importing the vendor
+    # package itself probes a live GPU before these injected failures run.
+    lightop_mhc = ModuleType("lightop.attention.mhc")
+    lightop_mhc.mhc_stage2_dual = lambda *a, **kw: None
+    lightop_mhc.supports_mhc_stage2_dual = lambda _dev: False
+    monkeypatch.setitem(sys.modules, lightop_mhc.__name__, lightop_mhc)
 
     # Transient probe errors fall back cleanly without raising.
     with monkeypatch.context() as mp:

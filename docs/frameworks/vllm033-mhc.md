@@ -226,3 +226,20 @@ draft M42 43.519→29.333 µs。M257 的直接边界调用反而变慢，
 同一对提交后，执行完整164题、实际 trace 和三轮不带 profiler 的性能测试。
 
 本次桥接/分派/provider 契约 CPU 回归121项通过；L0结构门禁通过。
+
+## TRA-114 review synchronization (2026-12-11)
+
+Packed mHC weights refresh existing buffers in place after weight changes,
+preserving addresses captured by Graph. The boundary custom-op schema declares
+its in-place aliases. The norm path uses the small-row boundary only through
+M=64 and retains Mega for larger rows. Inverse-RoPE version-1 admission cannot
+bypass qualification; compressor fusion declines batch-invariant mode.
+Optional LightOp import/probe failures fall back, while OOM propagates;
+block_k/num_warps reach the fallback kernel. Sparse decode cache keys include
+source tensor versions.
+
+Source: `00c9e5c5738cf2a961b91d5b8f577833c329e03a`. Current CPU contracts:
+161 passed, four device cases skipped. The optional-LightOp CPU test injects
+only the probe module to avoid import-time device discovery; it does not run
+a vendor kernel. New device, Graph and model/performance qualification remains
+required. The companion native LightOp fix is outside this Adapter PR.
