@@ -17,8 +17,13 @@ name: Nightly Image
 # 依赖自托管 runner 的 docker 与内网可达性（内网 registry / pip 归档 /
 # 资源服务器），因此固定跑在 hygon-image-build 上。
 #
+# 每次构建都带 --no-cache 全量重建：Dockerfile 里 hcu-runtime-* extra 的 vendor
+# 版本故意跟随 nightly 归档（pyproject 不钉版本），而 docker 层缓存不感知归档更新，
+# 命中缓存的 pip 层会静默沿用上一次的解析结果（2026-12-11 的 vllm 镜像就因此仍带
+# 12-04 构建的 deepgemm 2612041616）。
+#
 # 产物完整 tag 另以 artifact（image-tag-<image>，内容为 tag 的 tag.txt）形式留出，
-# 供下游仓库轮询本 workflow 的 build job 成功后下载（如 ciimage 的 sf_b075 转换链）。
+# 供下游任务在对应 build job 成功后读取本次推送的完整镜像引用。
 
 on:
   # 定时由外部仓库到点调 workflow_dispatch，本仓库不配置 schedule
@@ -106,7 +111,9 @@ jobs:
           echo "TAG=${TAG}" >> "$GITHUB_ENV"
           echo "LATEST_TAG=${LATEST_TAG}" >> "$GITHUB_ENV"
           echo "DTK_VER=${DTK_VER}" >> "$GITHUB_ENV"
-          docker build --pull \
+          # --no-cache：见文件头说明。nightly 镜像必须每晚从归档重新解析 adapter +
+          # vendor 栈，复用上一次构建的 pip 层会静默停在旧版本。
+          docker build --pull --no-cache \
             -f "${{ matrix.dockerfile }}" \
             --build-arg "BASE_IMAGE=${REGISTRY}/hcu/base/dtk:${BASE_IMAGE_TAG}" \
             --build-arg "PYPI_URL=${PYPI_URL}" \

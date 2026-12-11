@@ -249,6 +249,7 @@
   "tests/kernels/test_flash_mla.py": "no card: CPU torch cannot run it",
   "tests/kernels/test_fp4_staging_launch.py": "needs 'triton' (absent from the CPU job)",
   "tests/kernels/test_fp8_lt_heuristics.py": "no card: every test skips without a device",
+  "tests/kernels/test_fused_topk_bias_384.py": "needs 'triton' and gfx938 device (absent from the CPU job)",
   "tests/kernels/test_gdn_verify_aiter.py": "no card: every test skips without a device",
   "tests/kernels/test_gemm_fp8.py": "no card: every test skips without a device",
   "tests/kernels/test_gemm_int8.py": "no card: every test skips without a device",

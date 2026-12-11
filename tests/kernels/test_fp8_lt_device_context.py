@@ -46,7 +46,7 @@ def test_foreign_current_device_uses_tensor_device_and_restores_caller(
         assert state["device"] == owner, "vendor handle would use wrong device"
         assert (m, n, k, ap, wp, sap, swp, op, stream) == (
             7, 1024, 1024, 101, 102, 103, 104, 105, 987)
-        assert allow_tune is not capturing
+        assert allow_tune == 1
         state["calls"] += 1
         return result
 
@@ -59,9 +59,11 @@ def test_foreign_current_device_uses_tensor_device_and_restores_caller(
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=987))
     monkeypatch.setattr(torch, "empty", lambda *args, **kwargs: output)
 
-    if result < 0:
+    if capturing:
+        assert kernel.try_scaled_mm(a, w, sa, sw) is None
+    elif result < 0:
         with pytest.raises(RuntimeError, match="execution failed"):
             kernel.try_scaled_mm(a, w, sa, sw)
     else:
         assert kernel.try_scaled_mm(a, w, sa, sw) is (output if result else None)
-    assert state == {"device": caller, "calls": 1}
+    assert state == {"device": caller, "calls": int(not capturing)}

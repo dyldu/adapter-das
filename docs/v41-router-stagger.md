@@ -1,7 +1,8 @@
 # Deterministic BF16 router projection
 
 This kernel replaces BF16 -> FP32 GateLinear GEMM only. The native
-sqrtsoftplus / bias / TopK and weight loading remain in their original owners.
+weight loading remains in its original owner. The companion Plugin can bind
+the separately qualified fused Top-6 provider described below.
 The K traversal matches the qualified native Tensile stagger order: 128 BF16
 values of offset per 64-expert block. The tiled loop has masked generic row
 loads and writes; it does not encode request batch, prompt length or generation
@@ -32,3 +33,37 @@ The original 126-scenario precision gate keeps its tolerances unchanged.
 No new production environment variable or service flag is introduced. Whole
 model promotion still needs full164 HumanEval >=156, zero failed / truncated /
 invalid requests, eight-rank trace activation and no-profiler serving results.
+
+## Review corrections: projection order and fused Top-6
+
+The proposed M-dependent Split-K projection is withdrawn from the production
+provider. With cancellation, changing from ten K partitions at M1 to eight at
+M32 can change the sixth expert even for identical token/weight values. Fixed
+reduction order within one bucket does not prove native routing equivalence.
+`project` and `supported` retain the previously qualified staggered native
+order and row domain above; other rows must use the caller's saved native path.
+The native-byte comparison and changing-input Graph tests remain mandatory.
+
+`fused_topk_bias_384_triton` separately handles contiguous 384-expert Top-6
+scores on gfx938. Its sqrtsoftplus follows Core's FP32 expression
+`sqrt(x if x > 20 else log(1 + exp(x)))`, including rounding the addition to
+one. A log1p/Kahan rewrite preserves tiny negative-logit scores that Core rounds
+to zero and can therefore change both selected IDs and normalized weights.
+Equal scores select lower expert IDs. Padding, correction/vision bias, index
+dtype, renormalization and routed scaling remain explicit provider arguments.
+The companion Plugin owns admission and exact native fallback; the provider
+does not install a process-global Core wrapper.
+
+## TRA-121 review synchronization (2026-12-11)
+
+The fused provider admits FP32 logits with `sqrtsoftplus` only. Sigmoid, BF16
+and FP16 logits use the caller's native fallback. Selection sanitizes NaN
+scores/biases and tracks already selected experts separately, ensuring six
+unique expert IDs even when all remaining candidates equal negative infinity.
+The qualified projection traversal and row domain above are unchanged.
+
+Source: `d794ff7fe0fcf3babfecd7b4797b8da98eb23860`. CPU contracts: 39 passed,
+65 device cases skipped. Ten executions of the production Triton kernel in
+CPU interpreter mode matched an independent reference for FP32 underflow,
+NaN, negative-infinite bias, vision/padding and both renormalization modes.
+Interpreter results do not establish gfx938, Graph or model qualification.

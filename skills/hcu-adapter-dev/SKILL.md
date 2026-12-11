@@ -154,6 +154,9 @@ MoE router 的有限分数并列须遵循社区较小专家 ID 优先规则，�
 不能用无序 `torch.topk` 的任意赢家作为参考。bias 只参与排序，
 共享专家、renormalize 与 routed scaling 的原顺序保持不变；
 修复须配独立标量参考及变输入 graph replay，不据此宣布整模型精度通过。
+Router 的固定桶内确定性不代表跨桶或原生路由等价：Split-K 分块随 M 改变会
+在相消输入上改变专家 ID。保留已验证累加顺序与准入域；sqrtsoftplus 也须保留
+目标 Core 的 FP32 `1 + exp(x)` 舍入，不能用更精确的 log1p 改变零分并列。
 
 1. **同名 ≠ 同语义**：每个垫片必须对拍参考实现（cos/rel 断言），不能只测
    "能跑不崩"。案例：rope GPT-J cache 恒为半分 [cos|sin] 布局（fbc540c）。

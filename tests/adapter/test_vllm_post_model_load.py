@@ -149,6 +149,29 @@ def test_unavailable_requires_fail_closed(backend, worker, elastic):
         host.require_post_model_load(cfg)
 
 
+@pytest.mark.parametrize("error_type", [ModuleNotFoundError, ImportError, RuntimeError])
+def test_pcp_worker_import_failure_returns_admission_reason(monkeypatch, error_type):
+    from importlib import import_module
+
+    cfg = config()
+    cfg.parallel_config.worker_cls = "hcu_vllm_das.dsv41.worker.HcuDSV41PcpWorker"
+
+    def import_optional_worker(name, *args, **kwargs):
+        if name == "hcu_vllm_das.dsv41.worker":
+            raise error_type("PCP worker initialization failed")
+        return import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr("importlib.import_module", import_optional_worker)
+    reason = host.post_model_load_unavailable_reason(cfg)
+    assert cfg.parallel_config.worker_cls in reason
+    assert f"{error_type.__name__}: PCP worker initialization failed" in reason
+    assert host.model_mutation_guard_unavailable_reason(cfg) == reason
+    with pytest.raises(api.PostModelLoadError, match="PCP worker initialization failed"):
+        host.require_post_model_load(cfg)
+    with pytest.raises(api.ModelMutationError, match="PCP worker initialization failed"):
+        host.require_model_mutation_guard(cfg)
+
+
 def test_elastic_launch_env_is_not_silently_covered(monkeypatch):
     cfg = config()
     monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", "1")

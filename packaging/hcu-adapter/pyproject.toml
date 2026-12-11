@@ -161,6 +161,9 @@ hcu-runtime = [
     "hcu-adapter[hcu-runtime-serve]",
     "hcu-adapter[hcu-runtime-aux]",
 ]
+vllm-runtime = [
+    "modelscope",
+]
 
 [project.entry-points."vllm.platform_plugins"]
 hcu_adapter = "hcu_adapter.bridges.vllm:hcu_platform_plugin"
