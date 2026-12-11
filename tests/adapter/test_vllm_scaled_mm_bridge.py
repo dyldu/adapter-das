@@ -149,3 +149,53 @@ def test_scaled_mm_warmup_and_fallback_use_tensor_device(
         assert state['device'] == caller
     assert state['native_calls'] == (0 if dtype == torch.int8 else
                                    (0 if capturing else 1) + (0 if optimized else 2))
+
+
+@pytest.mark.parametrize('rows,has_bias,hip_result,capturing,expected', [
+    (1, False, 'hip', False, 'hip'),
+    (48, True, 'hip', True, 'hip'),
+    (49, False, 'hip', False, 'lt'),
+    (16, False, None, False, 'lt'),
+    (16, True, None, False, 'official'),
+    (0, False, 'hip', False, 'lt'),
+    (8, False, None, True, 'lt'),
+    (8, False, 'hip', True, 'hip'),
+])
+def test_native_hip_gemm_admission_keeps_vendor_and_official_fallback(
+        startup, monkeypatch, rows, has_bias, hip_result, capturing, expected):
+    """Use CPU tensors and provider doubles; never launch vendor/device math."""
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    from hcu_adapter.kernels import int8_hip_gemm_cpp as int8_hip_gemm, int8_scaled_mm_cpp, scaled_mm_lightop
+
+    module, _ = startup
+    class Op:
+        def __init__(self, dispatch):
+            self.dispatch = dispatch
+        def register_fake(self, fake):
+            pass
+        def __call__(self, *args):
+            return self.dispatch(*args)
+    monkeypatch.setattr(torch.library, 'custom_op', lambda name, fn, **kw: Op(fn))
+    monkeypatch.setattr(torch.cuda, 'device', lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: capturing)
+    monkeypatch.setattr(scaled_mm_lightop, 'supported', lambda *args: True)
+    hip = Mock(return_value=hip_result)
+    lt = Mock(return_value='lt')
+    warmup = Mock(return_value=True)
+    monkeypatch.setattr(int8_hip_gemm, 'try_hip_scaled_mm', hip)
+    monkeypatch.setattr(int8_hip_gemm, 'warmup', warmup)
+    monkeypatch.setattr(int8_scaled_mm_cpp, 'try_scaled_mm', lt)
+    assert bridge.install()
+    a = torch.zeros((rows, 256), dtype=torch.int8)
+    b = torch.zeros((256, 512), dtype=torch.int8)
+    bias = torch.zeros(512, dtype=torch.bfloat16) if has_bias else None
+    result = module.triton_scaled_mm(a, b, torch.ones(rows, 1), torch.ones(512, 1),
+                                    torch.bfloat16, bias)
+    assert result == expected
+    admitted = 1 <= rows <= 48
+    assert hip.call_count == int(admitted)
+    assert warmup.call_count == int(admitted and not capturing)
+    assert lt.call_count == int(not has_bias and (not admitted or hip_result is None))
+    if admitted:
+        assert hip.call_args.kwargs['bias'] is bias

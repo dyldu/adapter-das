@@ -288,6 +288,7 @@
   "tests/kernels/test_shared_act_quant_precision.py": "needs 'triton' (absent from the CPU job)",
   "tests/kernels/test_small_copy_jit_gpu.py": "no card: every test skips without a device",
   "tests/kernels/test_int8_scaled_mm_cpp.py": "needs gfx938 and installed hipBLASLt; exercises device algorithms and graph replay",
+  "tests/kernels/test_int8_hip_gemm.py": "needs gfx938 HCU device; exercises native HIP INT8 alignment, bounds and launch errors",
   "tests/kernels/test_vllm_paged_mqa_mask.py": "no card: every test skips without a device",
   "tests/kernels/test_w4a16_moe_deepgemm.py": "no card: every test skips without a device",
   "tests/kernels/test_w4a8_int8.py": "no card: every test skips without a device",
