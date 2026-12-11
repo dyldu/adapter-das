@@ -590,3 +590,128 @@ def test_offline_plan_reloads_and_unknown_names_fall_back(tmp_path, monkeypatch)
     plans[0].write_text('unknown solution name\n')
     _independent(fresh(), *args)
     assert plans[0].read_text() == 'unknown solution name\n'
+
+
+def test_shared_capture_group_retains_second_graph_after_first_destroyed():
+    _run_with_fresh_stream_cache(_check_shared_capture_group_two_graphs)
+
+
+@torch.inference_mode()
+def _check_shared_capture_group_two_graphs():
+    import gc
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+
+    args_a = _inputs(29, 160, 240)
+    args_b = _inputs(31, 160, 240)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        assert try_scaled_mm(*args_a) is not None
+        assert try_scaled_mm(*args_b) is not None
+    stream.synchronize()
+
+    # Use raw HIP stream capture/instantiation so graph A is destroyed while
+    # exec A stays alive, allowing graph B to potentially reuse graph A's hipGraph_t.
+    hip = ctypes.CDLL('libamdhip64.so')
+    hip.hipStreamBeginCapture.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    hip.hipStreamEndCapture.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    hip.hipGraphInstantiate.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+    ]
+    hip.hipGraphLaunch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    hip.hipGraphDestroy.argtypes = [ctypes.c_void_p]
+    hip.hipGraphExecDestroy.argtypes = [ctypes.c_void_p]
+
+    raw_stream = ctypes.c_void_p(stream.cuda_stream)
+    graph_a = ctypes.c_void_p()
+    exec_a = ctypes.c_void_p()
+    with torch.cuda.stream(stream):
+        assert hip.hipStreamBeginCapture(raw_stream, 0) == 0
+        out_a = try_scaled_mm(*args_a, capture_group=1)
+        assert out_a is not None
+        assert hip.hipStreamEndCapture(raw_stream, ctypes.byref(graph_a)) == 0
+    assert hip.hipGraphInstantiate(ctypes.byref(exec_a), graph_a, None, None, 0) == 0
+    assert hip.hipGraphDestroy(graph_a) == 0
+
+    graph_b = ctypes.c_void_p()
+    exec_b = ctypes.c_void_p()
+    with torch.cuda.stream(stream):
+        assert hip.hipStreamBeginCapture(raw_stream, 0) == 0
+        out_b = try_scaled_mm(*args_b, capture_group=1)
+        assert out_b is not None
+        assert hip.hipStreamEndCapture(raw_stream, ctypes.byref(graph_b)) == 0
+    assert hip.hipGraphInstantiate(ctypes.byref(exec_b), graph_b, None, None, 0) == 0
+    assert hip.hipGraphDestroy(graph_b) == 0
+
+    # Destroy exec A first: if graph B skipped attaching its own user-object
+    # token (e.g. because graph_b reused graph_a's pointer), its shared handle
+    # would be retired and potentially borrowed while exec B replays.
+    assert hip.hipGraphExecDestroy(exec_a) == 0
+    gc.collect()
+    stream.synchronize()
+
+    args_b[0].random_(-8, 9)
+    args_b[2].mul_(0.5)
+    assert hip.hipGraphLaunch(exec_b, raw_stream) == 0
+    stream.synchronize()
+    _independent(out_b, *args_b)
+    assert hip.hipGraphExecDestroy(exec_b) == 0
+
+    # Also verify standard PyTorch CUDAGraph A -> destroy A -> capture B -> replay B.
+    g_a = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_a, stream=stream):
+        p_a = try_scaled_mm(*args_a, capture_group=1)
+        assert p_a is not None
+    g_b = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_b, stream=stream):
+        p_b = try_scaled_mm(*args_b, capture_group=1)
+        assert p_b is not None
+    g_a.reset()
+    del g_a
+    gc.collect()
+    args_b[0].random_(-8, 9)
+    g_b.replay()
+    stream.synchronize()
+    _independent(p_b, *args_b)
+
+
+@torch.inference_mode()
+def test_markov_noncontiguous_anchor_and_argmax_validation():
+    from hcu_adapter.kernels.dsv41_int8_markov_triton import (
+        fused_int8_markov_argmax,
+        fused_int8_markov_greedy,
+    )
+
+    torch.manual_seed(77)
+    m, n_spec, v, k = 4, 3, 512, 256
+    w1 = torch.randn((v, k), device="cuda", dtype=torch.bfloat16)
+    w2_q = torch.randint(-8, 9, (v, k), device="cuda", dtype=torch.int8)
+    w2_s = torch.rand((v, 1), device="cuda", dtype=torch.float32) * 0.05
+    base_logits = torch.randn((m, n_spec, v), device="cuda", dtype=torch.bfloat16)
+    full_anchors = torch.arange(m * 2, device="cuda", dtype=torch.int64) * 13 % v
+    strided_anchors = full_anchors[::2]
+    assert not strided_anchors.is_contiguous()
+
+    got_strided = fused_int8_markov_greedy(w1, w2_q, w2_s, base_logits, strided_anchors)
+    got_contig = fused_int8_markov_greedy(w1, w2_q, w2_s, base_logits, strided_anchors.contiguous())
+    assert torch.equal(got_strided, got_contig)
+
+    q_embed = torch.randint(-8, 9, (m, k), device="cuda", dtype=torch.int8)
+    s_embed = torch.rand((m,), device="cuda", dtype=torch.float32) * 0.05
+    base_2d = base_logits[:, 0]
+    expected = (
+        base_2d.float()
+        + ((q_embed.float() @ w2_q.float().t()) * s_embed[:, None] * w2_s.view(1, -1)).bfloat16().float()
+    ).bfloat16().argmax(dim=-1)
+    got_argmax = fused_int8_markov_argmax(q_embed, w2_q, s_embed, w2_s, base_logits=base_2d)
+    assert torch.equal(got_argmax, expected)
+
+    with pytest.raises(ValueError):
+        fused_int8_markov_argmax(q_embed, w2_q, s_embed, w2_s[:-1])
+    with pytest.raises(ValueError):
+        fused_int8_markov_argmax(q_embed, w2_q, s_embed[:-1], w2_s)
+    with pytest.raises(ValueError):
+        fused_int8_markov_argmax(q_embed, w2_q, s_embed, w2_s, base_logits=base_2d.t())
+    with pytest.raises(ValueError):
+        fused_int8_markov_argmax(q_embed.float(), w2_q, s_embed, w2_s)

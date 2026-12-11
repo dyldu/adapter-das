@@ -12,9 +12,33 @@ from __future__ import annotations
 from importlib import import_module
 import inspect
 import logging
+import sys
 
 _LOG = logging.getLogger('hcu.adapter')
 _MARKER = '_hcu_lightop_scaled_mm'
+
+
+def _piecewise_capture_group() -> int:
+    """Share one hipBLASLt capture handle per stream across serial PIECEWISE segments.
+
+    Under FULL_AND_PIECEWISE, vLLM captures ~20 PIECEWISE sizes (~41 graph
+    segments each) before FULL graphs. Grouping those strictly serial segments
+    prevents PIECEWISE capture from exhausting the capture-handle budget before
+    Target FULL and Draft FULL graphs are recorded.
+    """
+    bcg = sys.modules.get('vllm.compilation.breakable_cudagraph')
+    if bcg is not None:
+        cls = getattr(bcg, 'BreakableCUDAGraphCapture', None)
+        if cls is not None and cls.is_active():
+            return 1
+    fc_mod = sys.modules.get('vllm.forward_context')
+    if fc_mod is not None:
+        is_avail = getattr(fc_mod, 'is_forward_context_available', None)
+        if callable(is_avail) and is_avail():
+            mode = getattr(fc_mod.get_forward_context(), 'cudagraph_runtime_mode', None)
+            if getattr(mode, 'name', None) == 'PIECEWISE':
+                return 1
+    return 0
 
 
 def install() -> bool:
@@ -90,7 +114,18 @@ def install() -> bool:
                     if out_dtype == torch.bfloat16 and bias is None:
                         sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()
                         sb = Bs.reshape(-1, 1).expand(B.shape[1], 1).contiguous()
-                        optimized = try_int8_scaled_mm(A, B.t(), sa, sb)
+                        capture_group = (
+                            _piecewise_capture_group()
+                            if torch.cuda.is_current_stream_capturing()
+                            else 0
+                        )
+                        optimized = (
+                            try_int8_scaled_mm(
+                                A, B.t(), sa, sb, capture_group=capture_group
+                            )
+                            if capture_group
+                            else try_int8_scaled_mm(A, B.t(), sa, sb)
+                        )
                         if optimized is not None:
                             return optimized
                     # Never enter the installed legacy INT8 dispatch on a miss:
