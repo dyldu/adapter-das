@@ -16,7 +16,8 @@ import torch
 
 _LIB_CACHE: Optional[ctypes.CDLL] = None
 _BUILD_FAILED: bool = False
-_HIP_SOURCE_PATH = Path(__file__).with_suffix(".hip")
+_HIP_SOURCE_PATH = Path(__file__).with_name("int8_hip_gemm.hip")
+_INT32_MAX = (1 << 31) - 1
 
 
 def _hip_gemm_enabled() -> bool:
@@ -146,9 +147,20 @@ def warmup() -> bool:
     return _compile_or_load_library() is not None
 
 
+def _within_offset_bounds(m: int, n: int, k: int, *, max_m: int) -> bool:
+    if m <= 0 or n <= 0 or k <= 0:
+        return False
+    if m > _INT32_MAX or n > _INT32_MAX or k > _INT32_MAX:
+        return False
+    return 64 * k < _INT32_MAX and max_m * k < _INT32_MAX
+
+
 def select_kernel_id(m: int, n: int, k: int) -> Optional[int]:
     """Select the gfx938 kernel_id (0..13) for (M, N, K), or None to fall back."""
     if m <= 0 or n < 512 or k < 512 or (k & 255) != 0:
+        return None
+    max_m = min(m, 16 if m <= 16 else (32 if m <= 32 else (48 if m <= 48 else 32)))
+    if not _within_offset_bounds(m, n, k, max_m=max_m):
         return None
 
     if m <= 16:
@@ -237,6 +249,8 @@ def try_hip_scaled_mm(
     n, wk = w_nk.shape
     if k != wk or m <= 0 or n <= 0 or k < 256 or (k & 255) != 0:
         return None
+    if not _within_offset_bounds(m, n, k, max_m=min(m, 48)):
+        return None
     if sa.numel() != m or sw.numel() != n:
         return None
 
@@ -277,6 +291,10 @@ def try_hip_scaled_mm(
         ctypes.c_int(n),
         ctypes.c_int(k),
     )
-    if rc != 0:
+    if rc < 0:
         return None
+    if rc > 0:
+        raise RuntimeError(
+            f"hcu_int8_hip_run launch failed: kernel_id={kid} shape=({m}, {n}, {k}) hipError={rc}"
+        )
     return out

@@ -166,7 +166,7 @@ def test_native_hip_gemm_admission_keeps_vendor_and_official_fallback(
     """Use CPU tensors and provider doubles; never launch vendor/device math."""
     from contextlib import nullcontext
     from unittest.mock import Mock
-    from hcu_adapter.kernels import int8_hip_gemm, int8_scaled_mm_cpp, scaled_mm_lightop
+    from hcu_adapter.kernels import int8_hip_gemm_cpp as int8_hip_gemm, int8_scaled_mm_cpp, scaled_mm_lightop
 
     module, _ = startup
     class Op:

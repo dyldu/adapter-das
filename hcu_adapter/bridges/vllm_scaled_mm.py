@@ -74,7 +74,7 @@ def install() -> bool:
     from hcu_adapter.kernels.scaled_mm_lightop import scaled_mm, supported
     from hcu_adapter.kernels.fp8_scaled_mm_cpp import try_scaled_mm
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm as try_int8_scaled_mm
-    from hcu_adapter.kernels.int8_hip_gemm import (
+    from hcu_adapter.kernels.int8_hip_gemm_cpp import (
         try_hip_scaled_mm,
         warmup as warmup_hip_scaled_mm,
     )

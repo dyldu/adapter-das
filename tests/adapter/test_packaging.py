@@ -379,3 +379,16 @@ def test_adapter_wheel_ships_vendor_gemm_source(adapter_wheel, tmp_path, provide
         archive.extract("hcu_adapter/kernels/" + provider + ".py", tmp_path)
     installed = tmp_path / ("hcu_adapter/kernels/" + provider + ".py")
     assert installed.with_suffix(".cpp").read_bytes() == (REPO_ROOT / relative).read_bytes()
+
+
+def test_adapter_wheel_ships_int8_hip_gemm_source(adapter_wheel, tmp_path):
+    hip_rel = "hcu_adapter/kernels/int8_hip_gemm.hip"
+    py_rel = "hcu_adapter/kernels/int8_hip_gemm_cpp.py"
+    with zipfile.ZipFile(adapter_wheel) as archive:
+        names = set(archive.namelist())
+        assert hip_rel in names
+        assert py_rel in names
+        archive.extract(hip_rel, tmp_path)
+        archive.extract(py_rel, tmp_path)
+    assert (tmp_path / hip_rel).read_bytes() == (REPO_ROOT / hip_rel).read_bytes()
+    assert 'with_name("int8_hip_gemm.hip")' in (tmp_path / py_rel).read_text(encoding="utf-8")

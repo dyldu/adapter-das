@@ -308,12 +308,13 @@ void v30_h4_occ3(
     const int rb = tid / TH_PER_ROW, c8 = (tid % TH_PER_ROW) * 8;
     if (tid < ROWS_PER_STEP * TH_PER_ROW) {
         for (int r = rb; r < valid_m; r += ROWS_PER_STEP) {
-            if (cta_n0 + c8 + 7 < N) {
-                *reinterpret_cast<u32x4*>(&Out_m[static_cast<int64_t>(r) * N + cta_n0 + c8]) =
+            uint16_t* dst = Out_m + static_cast<int64_t>(r) * N + cta_n0 + c8;
+            if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0 && (cta_n0 + c8 + 7 < N)) {
+                *reinterpret_cast<u32x4*>(dst) =
                     *reinterpret_cast<const u32x4*>(&s_out[r * BN + c8]);
             } else {
                 for (int e = 0; e < 8 && cta_n0 + c8 + e < N; ++e)
-                    Out_m[static_cast<int64_t>(r) * N + cta_n0 + c8 + e] = s_out[r * BN + c8 + e];
+                    dst[e] = s_out[r * BN + c8 + e];
             }
         }
     }
@@ -496,12 +497,13 @@ void v30_ck_2buf(
             for (int mr = rb; mr < SLICE_ROWS; mr += ROWS_PER_STEP) {
                 int m_local = (TILE_PER_PASS == M_TILES ? 0 : mt_base * 16) + mr;
                 if (m_local < valid_m) {
-                    if (cta_n0 + c8 + 7 < N) {
-                        *reinterpret_cast<u32x4*>(&Out_m[static_cast<int64_t>(m_local) * N + cta_n0 + c8]) =
+                    uint16_t* dst = Out_m + static_cast<int64_t>(m_local) * N + cta_n0 + c8;
+                    if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0 && (cta_n0 + c8 + 7 < N)) {
+                        *reinterpret_cast<u32x4*>(dst) =
                             *reinterpret_cast<const u32x4*>(&s_out[mr * BN + c8]);
                     } else {
                         for (int e = 0; e < 8 && cta_n0 + c8 + e < N; ++e)
-                            Out_m[static_cast<int64_t>(m_local) * N + cta_n0 + c8 + e] = s_out[mr * BN + c8 + e];
+                            dst[e] = s_out[mr * BN + c8 + e];
                     }
                 }
             }
@@ -634,7 +636,7 @@ void v30_ck_1buf(
 
 extern "C" {
 
-// Kernel ID enum exposed to int8_hip_gemm.py:
+// Kernel ID enum exposed to int8_hip_gemm_cpp.py:
 //   0: m16_ck2b_16     (BM=16, BN=16, WK=4, DBL_A=true,  SLC=true)
 //   1: m16_ck2b_32     (BM=16, BN=32, WK=4, DBL_A=true,  SLC=true)
 //   2: m16_ck2b_48     (BM=16, BN=48, WK=4, DBL_A=true,  SLC=true)
@@ -664,81 +666,80 @@ int hcu_int8_hip_run(
     int n,
     int k
 ) {
+    constexpr int64_t kInt32Max = 2147483647LL;
     if (m <= 0 || n <= 0 || k <= 0 || (k & 255) != 0) return -1;
+    const int64_t k64 = static_cast<int64_t>(k);
+    const int64_t max_m = (m < 48) ? static_cast<int64_t>(m) : 48LL;
+    if (64LL * k64 >= kInt32Max || max_m * k64 >= kInt32Max) return -1;
+    auto make_grid = [&](int bm, int bn) -> dim3 {
+        return dim3(
+            static_cast<unsigned int>((static_cast<int64_t>(n) + bn - 1) / bn),
+            static_cast<unsigned int>((static_cast<int64_t>(m) + bm - 1) / bm),
+            1
+        );
+    };
     switch (kernel_id) {
         case 0: {
-            dim3 g((n + 15) / 16, (m + 15) / 16, 1);
-            v30_ck_2buf<1, 1, 1, 4, true, true><<<g, 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
-            return 0;
+            v30_ck_2buf<1, 1, 1, 4, true, true><<<make_grid(16, 16), 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
+            break;
         }
         case 1: {
-            dim3 g((n + 31) / 32, (m + 15) / 16, 1);
-            v30_ck_2buf<1, 2, 1, 4, true, true><<<g, 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
-            return 0;
+            v30_ck_2buf<1, 2, 1, 4, true, true><<<make_grid(16, 32), 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
+            break;
         }
         case 2: {
-            dim3 g((n + 47) / 48, (m + 15) / 16, 1);
-            v30_ck_2buf<1, 3, 1, 4, true, true><<<g, 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
-            return 0;
+            v30_ck_2buf<1, 3, 1, 4, true, true><<<make_grid(16, 48), 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
+            break;
         }
         case 3: {
-            dim3 g((n + 63) / 64, (m + 15) / 16, 1);
-            v30_h4_occ3<1, 1, 1, 4, true, 1><<<g, 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
-            return 0;
+            v30_h4_occ3<1, 1, 1, 4, true, 1><<<make_grid(16, 64), 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
+            break;
         }
         case 4: {
-            dim3 g((n + 63) / 64, (m + 15) / 16, 1);
-            v30_h4_occ3<1, 1, 1, 4, false, 1><<<g, 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
-            return 0;
+            v30_h4_occ3<1, 1, 1, 4, false, 1><<<make_grid(16, 64), 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
+            break;
         }
         case 5: {
-            dim3 g((n + 15) / 16, (m + 31) / 32, 1);
-            v30_ck_2buf<2, 1, 1, 4, true, true><<<g, 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
-            return 0;
+            v30_ck_2buf<2, 1, 1, 4, true, true><<<make_grid(32, 16), 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
+            break;
         }
         case 6: {
-            dim3 g((n + 31) / 32, (m + 31) / 32, 1);
-            v30_ck_2buf<2, 2, 1, 4, true, true><<<g, 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
-            return 0;
+            v30_ck_2buf<2, 2, 1, 4, true, true><<<make_grid(32, 32), 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
+            break;
         }
         case 7: {
-            dim3 g((n + 47) / 48, (m + 31) / 32, 1);
-            v30_ck_2buf<2, 3, 1, 4, true, false><<<g, 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
-            return 0;
+            v30_ck_2buf<2, 3, 1, 4, true, false><<<make_grid(32, 48), 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
+            break;
         }
         case 8: {
-            dim3 g((n + 63) / 64, (m + 31) / 32, 1);
-            v30_h4_occ3<1, 2, 2, 2, true, 1><<<g, 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
-            return 0;
+            v30_h4_occ3<1, 2, 2, 2, true, 1><<<make_grid(32, 64), 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
+            break;
         }
         case 9: {
-            dim3 g((n + 63) / 64, (m + 31) / 32, 1);
-            v30_h4_occ3<1, 2, 2, 2, false, 1><<<g, 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
-            return 0;
+            v30_h4_occ3<1, 2, 2, 2, false, 1><<<make_grid(32, 64), 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
+            break;
         }
         case 10: {
-            dim3 g((n + 15) / 16, (m + 47) / 48, 1);
-            v30_ck_2buf<3, 1, 1, 4, true, false><<<g, 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
-            return 0;
+            v30_ck_2buf<3, 1, 1, 4, true, false><<<make_grid(48, 16), 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
+            break;
         }
         case 11: {
-            dim3 g((n + 31) / 32, (m + 47) / 48, 1);
-            v30_ck_1buf<3, 2, true><<<g, 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
-            return 0;
+            v30_ck_1buf<3, 2, true><<<make_grid(48, 32), 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
+            break;
         }
         case 12: {
-            dim3 g((n + 63) / 64, (m + 47) / 48, 1);
-            v30_ck_1buf<3, 4, true><<<g, 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
-            return 0;
+            v30_ck_1buf<3, 4, true><<<make_grid(48, 64), 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
+            break;
         }
         case 13: {
-            dim3 g((n + 63) / 64, (m + 47) / 48, 1);
-            v30_h4_occ3<3, 1, 1, 4, true, 1><<<g, 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
-            return 0;
+            v30_h4_occ3<3, 1, 1, 4, true, 1><<<make_grid(48, 64), 256, 0, stream>>>(a, w_nk, sa, sw, bias, bias_kind, out, m, n, k);
+            break;
         }
         default:
             return -2;
     }
+    hipError_t err = hipGetLastError();
+    return (err == hipSuccess) ? 0 : static_cast<int>(err);
 }
 
 }  // extern "C"
