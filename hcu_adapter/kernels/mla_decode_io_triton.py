@@ -12,13 +12,13 @@ except ImportError:
 
 
 def native_query_and_sink(q, attn_sink, native_heads):
-    """Native full-head contiguous inputs already have the required layout."""
+    """Borrow full-head inputs unless the provider would see the wrong sign."""
     rows, heads, _ = q.shape
     admitted = (not q.is_cuda or (rows > 0 and getattr(
         torch.cuda.get_device_properties(q.device), 'gcnArchName', '').split(':')[0] == 'gfx938'))
     if (admitted and heads == native_heads and q.is_contiguous()
             and (not q.is_cuda or q.data_ptr() % 256 == 0)):
-        queries = q.unsqueeze(1)
+        queries = q.resolve_neg().unsqueeze(1)
     else:
         queries = torch.zeros((rows, 1, native_heads, 512), dtype=q.dtype, device=q.device)
         queries[:, 0, :heads].copy_(q)
@@ -27,7 +27,7 @@ def native_query_and_sink(q, attn_sink, native_heads):
         if (admitted and heads == native_heads and attn_sink.numel() == native_heads
                 and attn_sink.is_contiguous()
                 and (not attn_sink.is_cuda or attn_sink.data_ptr() % 256 == 0)):
-            sink = attn_sink
+            sink = attn_sink.resolve_neg()
         else:
             sink = torch.full((native_heads,), -torch.inf, dtype=torch.float32, device=q.device)
             sink[:heads].copy_(attn_sink[:heads])
@@ -54,7 +54,10 @@ def try_mask_copy(result, output, main_lens, extra_lens):
             or result.shape[1:] not in ((64, 512), (128, 512))
             or output.shape != result.shape or result.dtype != torch.bfloat16
             or output.dtype != torch.bfloat16
-            or not all(t.is_cuda and t.device == result.device and t.is_contiguous() for t in tensors)
+            # A contiguous negative view still exposes unnegated storage to
+            # Triton. Let try_decode use its logical torch.where/copy_ path.
+            or not all(t.is_cuda and t.device == result.device and t.is_contiguous()
+                       and not t.is_neg() for t in tensors)
             or main_lens.shape != (result.shape[0],) or main_lens.dtype != torch.int32
             or (extra_lens is not None and (extra_lens.shape != main_lens.shape or extra_lens.dtype != torch.int32))):
         return False

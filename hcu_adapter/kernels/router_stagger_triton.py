@@ -42,7 +42,7 @@ def supported(a,w):
             or a.ndim!=2 or w.ndim!=2 or a.device.type!='cuda'
             or a.device!=w.device or a.dtype!=torch.bfloat16
             or w.dtype!=torch.bfloat16 or not a.is_contiguous()
-            or not w.is_contiguous() or a.shape[1]!=5120
+            or not w.is_contiguous() or a.is_neg() or w.is_neg() or a.shape[1]!=5120
             or tuple(w.shape)!=(384,5120)
             or not (0<=a.shape[0]<=4 or (32<=a.shape[0]<=64 and a.shape[0]%2==0))):
         return False

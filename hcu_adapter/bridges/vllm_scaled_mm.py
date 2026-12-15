@@ -97,19 +97,27 @@ def install() -> bool:
                     # it can report success with unwritten output. Qualification
                     # and official fallback cover all shapes without a blacklist.
                     return original(A, B, As, Bs, out_dtype, bias)
-                # The vendor lazily creates a per-device handle. Keep this eager
-                # initialization even when every warmup call takes the tuned path:
-                # an unseen graph shape must be able to use the original fallback.
-                if (A.device not in native_warmed_devices
-                        and not torch.cuda.is_current_stream_capturing()):
+                capturing = torch.cuda.is_current_stream_capturing()
+                if A.dtype == torch.float8_e4m3fn:
+                    if not capturing and out_dtype == torch.bfloat16 and bias is None:
+                        sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()
+                        sb = Bs.reshape(-1, 1).expand(B.shape[1], 1).contiguous()
+                        optimized = try_scaled_mm(A, B.t(), sa, sb)
+                        if optimized is not None:
+                            return optimized
+                    # LightOp owns a single handle per device. Only the default
+                    # eager stream may use it, including its first (warmup) call.
+                    if capturing or torch.cuda.current_stream(A.device) != torch.cuda.default_stream(A.device):
+                        # A contiguous singleton row can have stride (0, 1).
+                        # Triton also validates the leading stride. Rebuild the
+                        # view from the dense row without copying its storage.
+                        if A.shape[0] == 1:
+                            A = A[0].unsqueeze(0)
+                        # Triton addresses scales by element offset, without strides.
+                        return original(A, B, As.contiguous(), Bs.contiguous(), out_dtype, bias)
+                elif A.device not in native_warmed_devices and not capturing:
                     scaled_mm(A, B, As, Bs, out_dtype, bias, gemm=vendor)
                     native_warmed_devices.add(A.device)
-                if A.dtype == torch.float8_e4m3fn and out_dtype == torch.bfloat16 and bias is None:
-                    sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()
-                    sb = Bs.reshape(-1, 1).expand(B.shape[1], 1).contiguous()
-                    optimized = try_scaled_mm(A, B.t(), sa, sb)
-                    if optimized is not None:
-                        return optimized
                 return scaled_mm(A, B, As, Bs, out_dtype, bias, gemm=vendor)
         return original(A, B, As, Bs, out_dtype, bias)
 

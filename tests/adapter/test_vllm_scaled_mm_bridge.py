@@ -92,16 +92,24 @@ def test_unknown_host_site_stays_stock_in_auto_and_refuses_explicit(startup, cho
     assert not publications
 
 
+@pytest.mark.parametrize('explicit_stream', [False, True])
 @pytest.mark.parametrize('capturing', [False, True])
 @pytest.mark.parametrize('optimized', [False, True])
 @pytest.mark.parametrize('dtype', [torch.int8, torch.float8_e4m3fn])
 def test_scaled_mm_warmup_and_fallback_use_tensor_device(
-        startup, monkeypatch, capturing, optimized, dtype):
+        startup, monkeypatch, capturing, optimized, dtype, explicit_stream):
     """CPU ownership doubles, with opposite capture states on the two devices."""
     from contextlib import contextmanager
     from hcu_adapter.kernels import fp8_scaled_mm_cpp, int8_scaled_mm_cpp, scaled_mm_lightop
 
     module, _ = startup
+    original_scales = []
+
+    def official(input, weight, scale_a, scale_b, out_dtype, bias=None):
+        original_scales.append((scale_a, scale_b))
+        return 'official'
+
+    module.triton_scaled_mm = official
     caller, owner = torch.device('cuda:0'), torch.device('cuda:1')
     state = {'device': caller, 'native_calls': 0}
 
@@ -135,6 +143,8 @@ def test_scaled_mm_warmup_and_fallback_use_tensor_device(
     monkeypatch.setattr(torch.cuda, 'device', device_context)
     monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda:
         capturing if state['device'] == owner else not capturing)
+    monkeypatch.setattr(torch.cuda, 'default_stream', lambda device: 0)
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda device: int(explicit_stream))
     monkeypatch.setattr(scaled_mm_lightop, 'supported', lambda *args: True)
     monkeypatch.setattr(scaled_mm_lightop, 'scaled_mm', native)
     monkeypatch.setattr(fp8_scaled_mm_cpp, 'try_scaled_mm', tuned)
@@ -142,10 +152,25 @@ def test_scaled_mm_warmup_and_fallback_use_tensor_device(
     assert bridge.install()
     a = SimpleNamespace(device=owner, dtype=dtype, shape=(7, 1024))
     b = SimpleNamespace(shape=(1024, 1024), t=lambda: object())
-    sa, sb = torch.ones(7, 1), torch.ones(1024, 1)
+    sb = torch.arange(2048, dtype=torch.float32).reshape(1024, 2)[:, :1]
+    sa = torch.arange(14, dtype=torch.float32).reshape(7, 2)[:, :1]
+    if dtype == torch.int8:
+        expected = 'optimized' if optimized else 'official'
+    elif capturing:
+        expected = 'official'
+    elif optimized:
+        expected = 'optimized'
+    elif explicit_stream:
+        expected = 'official'
+    else:
+        expected = 'native'
     for _ in range(2):
-        assert module.triton_scaled_mm(a, b, sa, sb, torch.bfloat16) == (
-            'optimized' if optimized else ('official' if dtype == torch.int8 else 'native'))
+        assert module.triton_scaled_mm(a, b, sa, sb, torch.bfloat16) == expected
         assert state['device'] == caller
-    assert state['native_calls'] == (0 if dtype == torch.int8 else
-                                   (0 if capturing else 1) + (0 if optimized else 2))
+    assert state['native_calls'] == (2 if expected == 'native' else 0)
+    if dtype == torch.float8_e4m3fn and expected == 'official':
+        assert len(original_scales) == 2
+        for actual_a, actual_b in original_scales:
+            assert actual_a.is_contiguous() and actual_b.is_contiguous()
+            assert torch.equal(actual_a, sa)
+            assert torch.equal(actual_b, sb)

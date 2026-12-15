@@ -226,3 +226,138 @@ draft M42 43.519→29.333 µs。M257 的直接边界调用反而变慢，
 同一对提交后，执行完整164题、实际 trace 和三轮不带 profiler 的性能测试。
 
 本次桥接/分派/provider 契约 CPU 回归121项通过；L0结构门禁通过。
+
+## TRA-114 review synchronization (2026-12-11)
+
+Packed mHC weights refresh existing buffers in place after weight changes,
+preserving addresses captured by Graph. The pre-only custom op returns only
+new tensors; Python restores the passthrough residual outside the op, avoiding
+an undeclared input/output alias. The norm path uses the small-row boundary only through
+M=64 and retains Mega for larger rows. Inverse-RoPE version-1 admission cannot
+bypass qualification; compressor fusion declines batch-invariant mode.
+Optional LightOp import/probe failures fall back, while OOM propagates;
+block_k/num_warps reach the fallback kernel. Sparse decode cache keys include
+source tensor versions.
+
+Source: `00c9e5c5738cf2a961b91d5b8f577833c329e03a`. Current CPU contracts:
+161 passed, four device cases skipped. The optional-LightOp CPU test injects
+only the probe module to avoid import-time device discovery; it does not run
+a vendor kernel. New device, Graph and model/performance qualification remains
+required. The companion native LightOp fix is outside this Adapter PR.
+
+## Additional community review corrections (2026-12-14)
+
+The no-pre-mix boundary always allocates an independent collapse output. In
+particular, an M=1 slice may already be contiguous; `.contiguous()` cannot be
+used to guarantee storage independence. CPU checks cover LightOp/fallback
+branches and output mutation; the real gfx938 no-mix/no-norm Post path passes
+custom-op schema/FakeTensor opcheck and changing-input HIP Graph replay.
+
+Forward-context selector/plan caching now refuses tensors without a version
+counter. Holding a strong reference prevents address reuse but cannot detect
+in-place writes to inference tensors. Dense SWA and compressed TopK banks
+recompute when updates cannot be tracked; versioned, unchanged selectors still
+reuse their results. No GPU content hash or host synchronization is added.
+
+Inverse-RoPE qualification streams the same twenty native-reference cases,
+eliminating failing FMA modes in the original preference order. Every surviving
+mode still passes all cases byte-for-byte. Inputs/reference outputs are freed
+before the next case, and the large temporary integer input is released early.
+On nmz30/gfx938, the selected mode stays 5 and measured peak extra allocated
+memory decreases from 520301568 to 134354944 bytes (496.2 to 128.1 MiB).
+Model accuracy and final serving performance remain separate gates.
+
+The F006 device regression accepts whichever of the six supported modes
+passes native qualification and checks it against the recorded cache entry;
+restricting it to modes 0/1 incorrectly rejected the qualified gfx938 mode 5. It retains the version-1
+contract refusal and compares actual fused writeback with Core byte-for-byte,
+including empty rows, eager execution, an initial Graph replay and two replays
+after in-place changes to source values, both length banks and positions.
+This correction changes tests and documentation only.
+
+Optional LightOp Stage-2 now remembers a missing module or callable export in
+its process, so forty repeated missing-entry probes fall back with one import
+attempt and one warning. The state resets after fork or replacement of the
+owning modules/exports. The environment switch is still checked on every call,
+and capability remains device-specific. Internal dependency/import failures,
+capability errors and call errors remain retryable; their warnings are limited
+to once per minute for each owner and failure phase. OOM continues to propagate
+from import, capability and execution, including consecutive calls.
+
+Sparse decode rejects inference tensor cache keys through `torch.is_inference`
+before reading `_version`, avoiding a repeated exception on this hot path.
+Other versionless wrappers still use the existing exception fallback, and
+inference selectors/plans still recompute after mutation. CPU regressions cover
+forty repeated boundary fallbacks and transient retries as well as module
+replacement, runtime switch changes and a real fork; device qualification
+remains a separate gate.
+
+Round-four relevant Adapter CPU checks pass 213 cases (6 GPU skips on that CPU run); the complete TRA-114 file passes all 26 cases on gfx938. The same forty-call missing-entry probe now emits one warning. The full native/Graph and OOM/fallback checks are retained.
+
+The throttled Stage-2 failure logger is classified as a per-process warning
+under the existing startup-log policy. It stays visible for each worker; the
+classification does not demote failures or exempt other warning sites.
+
+## Capture and eager cache ownership
+
+Recording a HIP Graph does not execute a pending packed-weight copy. A dirty
+mHC entry or a changed version therefore uses private packing during capture.
+The next eager refresh updates the shared address in place after waiting for
+any earlier writer on another stream. Clean captures keep the warmed buffer.
+This covers in-place weight reloads. Replacing a captured input allocation
+still requires recapture.
+
+Sparse MLA reuses versioned selectors and plan tensors within one eager
+forward and stream. Each capture records its own selector and plan generation.
+A shared forward context and static input pointers cannot identify a graph.
+The 64- and 128-head regressions warm up and capture two graphs in the same
+vLLM context, then alternate them after in-place index and length changes.
+They use finite, independently packed KV pages and compare native FlashMLA
+outputs with the FP64 reference. Both cases exceeded 0.77 relative error
+before this fix and pass the existing 0.02 bound and cosine check afterward.
+
+Compressor GEMM, Q/KV normalization and inverse RoPE decline unresolved
+negative views. Inverse RoPE preflight propagates allocation failures.
+The effect of regenerating metadata during Graph replay on model throughput
+has not been measured.
+
+## Logical views in sparse decode
+
+A contiguous negative view can expose storage with the opposite sign. Both
+inverse RoPE and plain mask/copy check the view bit before a raw write.
+For BF16 outputs the fallback masks empty rows with PyTorch and copies into
+the logical view. It returns zero rotated rows so the caller still owns RoPE.
+Packed KV or MXFP8 buffers with unresolved signs are declined before dispatch.
+
+Full-head Q and sink inputs use `resolve_neg()` before FlashMLA. Both single
+and paired selector launches resolve dense values and lengths or CSR values
+and pointers before reading strides. Ordinary tensors retain their storage.
+On gfx938, 64- and 128-head native decode with independently packed KV agrees
+with materialized inputs. The tests also update inputs between Graph replays
+and compare with the FP64 reference. A separate constant-provider regression
+isolates the sign of the writeback and checks SWA-only, extra-only and empty
+rows.
+
+## Compressor projection at batch boundaries
+
+For BF16 K=5120, N in {512, 1024} and 1 <= M <= 256, the gfx938 provider
+exports `SPLIT_K = 8`. Each partial reduces 640 K elements. The previous
+8-to-4 transition at 64/65 rows for N=1024 or 128/129 for N=512 changed the
+FP32 reduction order for tokens already in the batch. With nonzero products
+1, -1 and 2^-26 at offsets 0, 1280 and 1920, the larger batch lost the last
+term. The eager and Graph regression now preserves it at both boundaries.
+The partial buffer uses 8 × M × N FP32 elements, at most 8 MiB per call.
+Batch-invariant mode still declines the provider.
+
+On gfx938, identical input prefixes matched the fixed 256-row result at
+every admitted M for each width. Split-K can still round differently from
+native GEMM. [Plugin #661](https://github.com/HYGON-AI/vllm-plugin-das/pull/661)
+uses this provider by default when the contract matches. Missing providers,
+incompatible versions and unsupported inputs keep the native path. To isolate
+rounding effects, use the existing `HCU_DISABLE_OPS=vllm_compressor_gemm` and
+restart workers before capturing graphs.
+
+No additional environment variable is required. The same existing disable
+list recognizes `vllm_mla_step_hoist` for eager MLA reuse, `vllm_mhc_stage2`
+for the optional LightOp reduction and `vllm_mhc_seam_norm` for seam fusion.
+Unqualified paths continue to fall back automatically.

@@ -72,3 +72,33 @@ def test_unsupported_preserves_output():
     cs=torch.ones(1,64,device='cuda')
     assert not try_mask_copy_rope(result,output,lengths,None,pos,cs)
     assert (output==3).all()
+
+
+@torch.inference_mode()
+def test_inverse_rope_declines_negative_views_without_writing():
+    from hcu_adapter.kernels.mla_decode_rope_triton import try_mask_copy_rope
+
+    result = torch.ones(1, 64, 512, device='cuda', dtype=torch.bfloat16)
+    output = torch.full_like(result, 3)
+    lengths = torch.ones(1, device='cuda', dtype=torch.int32)
+    pos = torch.zeros(1, device='cuda', dtype=torch.int64)
+    cs = torch.ones(1, 64, device='cuda')
+    args = [result, output, lengths, lengths.clone(), pos, cs]
+    for i, tensor in enumerate(args):
+        negative = args.copy()
+        negative[i] = torch._neg_view(tensor)
+        assert not try_mask_copy_rope(*negative)
+        assert (output == 3).all()
+
+
+def test_inverse_rope_preflight_propagates_oom(monkeypatch):
+    from hcu_adapter.kernels import mla_decode_rope_triton as rope
+
+    def out_of_memory(*args):
+        raise torch.cuda.OutOfMemoryError('inverse RoPE sample')
+
+    monkeypatch.setattr(rope, '_qualified_inverse_rope', {})
+    monkeypatch.setattr(rope, '_inverse_rope_cases', out_of_memory)
+    with pytest.raises(torch.cuda.OutOfMemoryError, match='inverse RoPE sample'):
+        rope.qualify_inverse_rope(torch.device('cuda', 0))
+    assert not rope._qualified_inverse_rope

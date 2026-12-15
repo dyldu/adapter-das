@@ -365,6 +365,20 @@ def validate_config(cfg) -> bool:
     return True
 
 
+def _try_split_compressor(x, weight):
+    """Keep both temporary FP32 tiles local so an OOM retry can reuse their storage."""
+    import torch
+
+    try:
+        return torch.cat([
+            torch.mm(x, part.T, out_dtype=torch.float32)
+            for part in weight.chunk(2, dim=0)
+        ], dim=1)
+    except torch.OutOfMemoryError:
+        # The full projection only needs the final output, not the two tiles.
+        return None
+
+
 def build_classes():
     """Resolve and cache the owned PCP classes against the imported vLLM.
 
@@ -471,6 +485,39 @@ def build_classes():
 
             forward = DeepseekV4Attention.forward
             _alloc_attn_out = DeepseekV4Attention._alloc_attn_out
+
+            def _run_parallel_input_projections(self, hidden_states):
+                # PCP runs these projections serially. On gfx938 the full
+                # BF16 -> FP32 compressor GEMM falls back to scalar FMAs.
+                # Split only the output channels so both halves use MMAC.
+                x = hidden_states
+                if (self.compressor is None or self.aux_stream_list is not None
+                        or not x.is_cuda or x.dtype != torch.bfloat16
+                        or x.shape != (4096, 5120) or not x.is_contiguous()):
+                    return super()._run_parallel_input_projections(x)
+
+                # The plugin may wrap the Core projection after class creation.
+                # Let its backend selection and memory checks own the whole call.
+                if hasattr(DeepseekV4Attention._run_parallel_input_projections, "__wrapped__"):
+                    return super()._run_parallel_input_projections(x)
+
+                weight = self.compressor.fused_wkv_wgate.weight
+                if (weight.shape != (1024, 5120) or weight.dtype != x.dtype
+                        or weight.device != x.device or not weight.is_contiguous()
+                        or getattr(torch.cuda.get_device_properties(x.device),
+                                   "gcnArchName", "").split(":")[0]
+                        != "gfx938"):
+                    return super()._run_parallel_input_projections(x)
+
+                qr_kv = self._fused_wqa_wkv_gemm(x)
+                kv_score = _try_split_compressor(x, weight)
+                if kv_score is None:
+                    # Retry outside the exception handler without repeating qr_kv.
+                    kv_score = torch.mm(x, weight.T, out_dtype=torch.float32)
+                weights = None
+                if self.indexer is not None:
+                    weights, _ = self.indexer.weights_proj(x)
+                return qr_kv, kv_score, weights
 
             def _pcp_kv_allgather_stream(self):
                 """Optional eager overlap stream supplied by the owning runner."""

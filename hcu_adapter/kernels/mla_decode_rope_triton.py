@@ -6,7 +6,6 @@ import logging
 import os
 
 import torch
-from hcu_adapter.operator_contracts import supports_operator_contract
 
 try:
     import triton
@@ -15,7 +14,7 @@ except ImportError:
     triton = None
 
 _LOG = logging.getLogger('vllm.hcu_adapter')
-_qualified_inverse_rope = set()
+_qualified_inverse_rope = {}
 _preflight = {'refusal': None}
 
 
@@ -41,9 +40,17 @@ def _native_matches(device):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as native
 
     entries = _native_entries(native)
-    return all(callable(entry) for entry in entries) and (
-        (os.getpid(), device, *entries) in _qualified_inverse_rope
-        or supports_operator_contract(native, 'mla_bf16_inverse_rope'))
+    if not all(callable(entry) for entry in entries):
+        return False
+    key = (os.getpid(), device, *entries)
+    return key in _qualified_inverse_rope
+
+
+def _selected_fma_mode(device):
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as native
+
+    key = (os.getpid(), device, *_native_entries(native))
+    return _qualified_inverse_rope.get(key, 1)
 
 
 if triton is not None:
@@ -75,6 +82,52 @@ if triton is not None:
         tl.store(Output + base + 448 + 2 * k + 1, odd.to(tl.bfloat16))
 
 
+def _inverse_rope_cases(device, native_inverse_rope):
+    """Yield one native-reference case at a time, releasing it before the next."""
+    det_angle = torch.arange(256 * 32, device=device, dtype=torch.float32).reshape(256, 32) / 61
+    det_cos_sin = torch.cat((det_angle.cos(), det_angle.sin()), dim=1)
+    del det_angle
+    for rows, heads in ((1, 64), (8, 128), (48, 64), (64, 128), (256, 64), (256, 128)):
+        bits = torch.arange(rows * heads * 512, device=device, dtype=torch.int32)
+        result = bits.to(torch.int16).view(torch.bfloat16).reshape(rows, heads, 512)
+        del bits
+        row = torch.arange(rows, device=device, dtype=torch.int32)
+        for with_extra in (False, True):
+            main = row % 3 - 1
+            extra = row % 2 if with_extra else None
+            live = main > 0 if extra is None else main + extra > 0
+            positions = (255 - row).to(torch.int64) if with_extra else 255 - row
+            expected = torch.where(live[:, None, None], result, 0.)
+            native_inverse_rope(expected, positions, det_cos_sin, 64)
+            yield ('deterministic angles', rows, heads, with_extra,
+                   result, main, extra, positions, det_cos_sin, expected)
+            del expected, main, extra, positions, live
+        del result, row
+    del det_cos_sin
+
+    generator = torch.Generator(device=device).manual_seed(231211)
+    for rows, heads in ((17, 64), (42, 128), (129, 64), (256, 128)):
+        angle = torch.randn(512, 32, device=device, generator=generator)
+        cos_sin = torch.cat((angle.cos(), angle.sin()), dim=1)
+        del angle
+        for with_extra in (False, True):
+            result = (torch.randn(rows, heads, 512, device=device, dtype=torch.float32,
+                                  generator=generator) * .25).to(torch.bfloat16)
+            main = torch.randint(-1, 3, (rows,), device=device, dtype=torch.int32,
+                                 generator=generator)
+            extra = (torch.randint(0, 3, (rows,), device=device, dtype=torch.int32,
+                                   generator=generator) if with_extra else None)
+            positions = torch.randint(0, 512, (rows,), device=device, dtype=torch.int64,
+                                      generator=generator)
+            live = main > 0 if extra is None else main + extra > 0
+            expected = torch.where(live[:, None, None], result, 0.)
+            native_inverse_rope(expected, positions, cos_sin, 64)
+            yield ('random angles', rows, heads, with_extra,
+                   result, main, extra, positions, cos_sin, expected)
+            del result, expected, main, extra, positions, live
+        del cos_sin
+
+
 @torch.inference_mode()
 def qualify_inverse_rope(device):
     """Check the installed inverse RoPE against fused BF16 writeback before capture."""
@@ -96,63 +149,41 @@ def qualify_inverse_rope(device):
         if torch.cuda.is_current_stream_capturing():
             return False
         try:
-            angle = torch.arange(256 * 32, device=device, dtype=torch.float32).reshape(256, 32) / 61
-            cos_sin = torch.cat((angle.cos(), angle.sin()), dim=1)
-            for rows, heads in ((1, 64), (8, 128), (48, 64), (64, 128), (256, 64), (256, 128)):
-                # Include every BF16 encoding at the largest shape.
-                bits = torch.arange(rows * heads * 512, device=device, dtype=torch.int32)
-                result = bits.to(torch.int16).view(torch.bfloat16).reshape(rows, heads, 512)
-                output = torch.empty_like(result)
-                row = torch.arange(rows, device=device, dtype=torch.int32)
-                for with_extra in (False, True):
-                    main = row % 3 - 1
-                    extra = row % 2 if with_extra else None
-                    live = main > 0 if extra is None else main + extra > 0
-                    positions = (255 - row).to(torch.int64) if with_extra else 255 - row
-                    expected = torch.where(live[:, None, None], result, 0.)
-                    entries[1](expected, positions, cos_sin, 64)
-                    _mask_copy_inverse_rope_heads[(rows, triton.cdiv(heads,16))](
-                        result, output, main, extra, positions, cos_sin,
-                        heads, with_extra, 16, num_warps=4)
-                    if not torch.equal(output.view(torch.uint8), expected.view(torch.uint8)):
-                        _refuse('deterministic angles', output, expected, rows, heads, with_extra)
-                        return False
-            # The deterministic angles above do not reach the inputs on which the fused
-            # kernel and vLLM Core disagree on some gfx938 nodes (K8s L1 lane,
-            # 2026-12-03: 1-ULP odd-lane differences for m >= 17 only; not reproduced
-            # on the validation hosts, cause not established). Seeded random angles and
-            # inputs make the preflight see the arithmetic the serving path sees; a
-            # mismatch refuses the fused writeback instead of surfacing later.
-            generator = torch.Generator(device=device).manual_seed(231211)
-            for rows, heads in ((17, 64), (42, 128), (129, 64), (256, 128)):
-                angle = torch.randn(512, 32, device=device, generator=generator)
-                cos_sin = torch.cat((angle.cos(), angle.sin()), dim=1)
-                for with_extra in (False, True):
-                    result = (torch.randn(rows, heads, 512, device=device, dtype=torch.float32,
-                                          generator=generator) * .25).to(torch.bfloat16)
+            # Eliminate failing modes as each sample arrives. A surviving mode
+            # must still pass all twenty cases byte-for-byte, in the same
+            # preference order, without retaining all inputs/reference outputs.
+            modes = [1, 3, 2, 4, 5, 0]
+            for case in _inverse_rope_cases(device, entries[1]):
+                label, rows, heads, with_extra, result, main, extra, positions, cos_sin, expected = case
+                surviving = []
+                for fma_mode in modes:
                     output = torch.empty_like(result)
-                    main = torch.randint(-1, 3, (rows,), device=device, dtype=torch.int32,
-                                         generator=generator)
-                    extra = (torch.randint(0, 3, (rows,), device=device, dtype=torch.int32,
-                                           generator=generator) if with_extra else None)
-                    positions = torch.randint(0, 512, (rows,), device=device, dtype=torch.int64,
-                                              generator=generator)
-                    live = main > 0 if extra is None else main + extra > 0
-                    expected = torch.where(live[:, None, None], result, 0.)
-                    entries[1](expected, positions, cos_sin, 64)
-                    _mask_copy_inverse_rope_heads[(rows, triton.cdiv(heads,16))](
+                    _mask_copy_inverse_rope_heads[(rows, triton.cdiv(heads, 16))](
                         result, output, main, extra, positions, cos_sin,
-                        heads, with_extra, 16, num_warps=4)
-                    if not torch.equal(output.view(torch.uint8), expected.view(torch.uint8)):
-                        _refuse('random angles', output, expected, rows, heads, with_extra)
-                        return False
+                        heads, with_extra, 16, fma_mode, num_warps=4,
+                        enable_fp_fusion=(fma_mode == 0))
+                    if torch.equal(output.view(torch.uint8), expected.view(torch.uint8)):
+                        surviving.append(fma_mode)
+                    elif not surviving and fma_mode == modes[-1]:
+                        _refuse(label, output, expected, rows, heads, with_extra)
+                    del output
+                if not surviving:
+                    return False
+                modes = surviving
+                # Release caller references before the generator allocates the
+                # next case; the generator also drops its previous references.
+                del case, result, main, extra, positions, cos_sin, expected
+            matched_mode = modes[0]
+        except torch.cuda.OutOfMemoryError:
+            raise
         except (AttributeError, OSError, TypeError, ValueError, RuntimeError) as error:
             _preflight['refusal'] = 'preflight unavailable: %s' % error
             _LOG.warning('HCU inverse RoPE preflight unavailable: %s', error)
             return False
     _preflight['refusal'] = None
-    _qualified_inverse_rope.add((os.getpid(), device, *entries))
-    _LOG.info('HCU fused MLA inverse RoPE writeback admitted after native preflight')
+    _qualified_inverse_rope[(os.getpid(), device, *entries)] = matched_mode
+    _LOG.info('HCU fused MLA inverse RoPE writeback admitted after native preflight (fma_mode=%d)',
+              matched_mode)
     return True
 
 
@@ -164,7 +195,8 @@ def try_mask_copy_rope(result, output, main_lens, extra_lens, positions, cos_sin
             or result.shape[1:] not in ((64, 512), (128, 512))
             or output is None or output.shape != result.shape
             or result.dtype != torch.bfloat16 or output.dtype != torch.bfloat16
-            or not all(t.is_cuda and t.device == result.device and t.is_contiguous() for t in tensors)
+            or not all(t.is_cuda and t.device == result.device and t.is_contiguous()
+                       and not t.is_neg() for t in tensors)
             or main_lens.shape != (result.shape[0],) or main_lens.dtype != torch.int32
             or (extra_lens is not None and (extra_lens.shape != main_lens.shape or extra_lens.dtype != torch.int32))
             or positions.shape != main_lens.shape or positions.dtype not in (torch.int32, torch.int64)
@@ -175,7 +207,9 @@ def try_mask_copy_rope(result, output, main_lens, extra_lens, positions, cos_sin
         return False
     if not _native_matches(result.device):
         return False
-    _mask_copy_inverse_rope_heads[(result.shape[0], triton.cdiv(result.shape[1],16))](
+    fma_mode = _selected_fma_mode(result.device)
+    _mask_copy_inverse_rope_heads[(result.shape[0], triton.cdiv(result.shape[1], 16))](
         result, output, main_lens, extra_lens, positions, cos_sin,
-        result.shape[1], extra_lens is not None, 16, num_warps=4)
+        result.shape[1], extra_lens is not None, 16, fma_mode, num_warps=4,
+        enable_fp_fusion=(fma_mode == 0))
     return True

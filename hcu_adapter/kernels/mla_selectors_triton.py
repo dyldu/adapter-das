@@ -253,12 +253,24 @@ _WRITE_LAUNCH = _FastLaunch(_write_padded)
 _FUSED_LAUNCH = _FastLaunch(_selectors_fused)
 
 
+def _resolve_selector_views(dense, lengths, flat, indptr):
+    """Pass logical values to both Triton paths before computing strides.
+
+    resolve_neg() returns the same tensor for ordinary inputs. A negative
+    strided view may instead materialize with a different stride.
+    """
+    if flat is not None:
+        return None, None, flat.resolve_neg(), indptr.resolve_neg()
+    return dense.resolve_neg(), lengths.resolve_neg(), None, None
+
+
 def selectors(dense, lengths, flat, indptr, rows, num_slots, *, fused=True):
     """Return exactly the eager padded int32 ids and counts for bounded rows.
 
     All input strides are honored. CSR storage capacity, not indptr[-1],
     determines the host-known row width. There are no device-to-host reads.
     """
+    dense, lengths, flat, indptr = _resolve_selector_views(dense, lengths, flat, indptr)
     is_csr = flat is not None
     if is_csr:
         values = flat

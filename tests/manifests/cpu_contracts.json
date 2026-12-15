@@ -174,6 +174,7 @@
   "tests/vendor/test_flash_attn.py"
  ],
  "gpu": {
+  "tests/adapter/test_pcp_compressor.py": "requires gfx938 and vLLM to compare PCP compressor outputs against an FP32 reference",
   "tests/kernels/test_mla_native_plan_dynamic.py": "needs gfx938 and installed FlashMLA; exercises device scheduling and attention",
   "tests/adapter/test_ct_w4a8_real_loader.py": "no card: every test skips without a device",
   "tests/adapter/test_diffusion_allreduce_policy.py": "needs the host package 'sglang' (absent from the CPU job)",
@@ -249,6 +250,7 @@
   "tests/kernels/test_flash_mla.py": "no card: CPU torch cannot run it",
   "tests/kernels/test_fp4_staging_launch.py": "needs 'triton' (absent from the CPU job)",
   "tests/kernels/test_fp8_lt_heuristics.py": "no card: every test skips without a device",
+  "tests/kernels/test_fused_topk_bias_384.py": "needs 'triton' and gfx938 device (absent from the CPU job)",
   "tests/kernels/test_gdn_verify_aiter.py": "no card: every test skips without a device",
   "tests/kernels/test_gemm_fp8.py": "no card: every test skips without a device",
   "tests/kernels/test_gemm_int8.py": "no card: every test skips without a device",
@@ -287,6 +289,7 @@
   "tests/kernels/test_sglang_mla_decode.py": "no card: every test skips without a device",
   "tests/kernels/test_shared_act_quant_precision.py": "needs 'triton' (absent from the CPU job)",
   "tests/kernels/test_small_copy_jit_gpu.py": "no card: every test skips without a device",
+  "tests/kernels/test_tra114_regressions.py": "needs gfx938 ROCm GPU, triton, and vllm host packages (absent from the CPU job)",
   "tests/kernels/test_int8_scaled_mm_cpp.py": "needs gfx938 and installed hipBLASLt; exercises device algorithms and graph replay",
   "tests/kernels/test_vllm_paged_mqa_mask.py": "no card: every test skips without a device",
   "tests/kernels/test_w4a16_moe_deepgemm.py": "no card: every test skips without a device",

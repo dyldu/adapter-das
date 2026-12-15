@@ -52,3 +52,44 @@ def test_empty_and_large_shapes_keep_original_selector_path():
     assert try_selector_banks((x,n,None,None),(x[:,:0],n,None,None),2,128,128) is None
     x=torch.ones(2,4097,device='cuda',dtype=torch.int32)
     assert try_selector_banks((x,n,None,None),(x,n,None,None),2,8192,8192) is None
+
+
+@torch.inference_mode()
+def test_negative_strided_dense_and_csr_views():
+    from hcu_adapter.kernels.mla_selector_pair_triton import try_selector_banks
+    from hcu_adapter.kernels.mla_sparse_decode_dtk import _selectors_eager
+    from hcu_adapter.kernels.mla_selectors_triton import selectors
+
+    def negative(values):
+        buf = torch.tensor(values, device='cuda', dtype=torch.int32)
+        backing = buf.new_empty(2 * buf.numel())[::2]
+        backing.copy_(-buf)
+        return torch._neg_view(backing)
+
+    dense = negative([3, 2, -1, 5, 7, 0, 2, -1]).view(2, 4)
+    flat = negative([4, 3, 6, 5, -1, 2, -1, -1])
+    banks = [(dense, negative([2, 3]), None, None),
+             (None, None, flat, negative([0, 3, 6]))]
+
+    def project():
+        paired = try_selector_banks(*banks, 2, 16, 16)
+        single = [selectors(*b, 2, 16) for b in banks]
+        return paired, single
+
+    def check(outputs):
+        for result in outputs:
+            assert result is not None
+            for bank, got in zip(banks, result):
+                expected = _selectors_eager(*bank, 2, 16)
+                assert torch.equal(got[0], expected[0])
+                assert torch.equal(got[1], expected[1])
+
+    check(project())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = project()
+    for step in (1, 2):
+        dense.add_(step)
+        flat.add_(step)
+        graph.replay()
+        check(captured)

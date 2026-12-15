@@ -110,6 +110,8 @@ PER_PROCESS = {
     "infra/watchdog_cold.py install HCU adapter: cold-JIT watchdog floor not",
     "kernels/mhc_aiter.py load_provider AITER TileLang mHC enabled but pre_big_f",
     "kernels/mhc_aiter.py load_provider AITER mHC capability %s absent; this rou",
+    # Optional vendor failures remain visible per process, after throttling.
+    "kernels/mhc_boundary_triton.py _warn_lightop_stage2 message",
     "kernels/mhc_mega.py _count_prepare mHC mega Fn has no mutation version; rep",
     "kernels/mla_decode_rope_triton.py _refuse HCU inverse RoPE preflight output differ",
     "kernels/mla_native_plan_triton.py qualify_native_plan HCU FlashMLA plan preflight found an inc",

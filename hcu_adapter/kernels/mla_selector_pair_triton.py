@@ -3,7 +3,7 @@
 import torch
 import triton
 import triton.language as tl
-from .mla_selectors_triton import _selectors_fused
+from .mla_selectors_triton import _resolve_selector_views, _selectors_fused
 
 @triton.jit
 def _selector_banks(V0,I0,L0,O0,C0,V1,I1,L1,O1,C1,
@@ -19,7 +19,7 @@ def _selector_banks(V0,I0,L0,O0,C0,V1,I1,L1,O1,C1,
         _selectors_fused(V1,I1,L1,O1,C1,R1,S1,IP1,LP1,W1,CAP1,SLOTS1,CSR1,B1,P1)
 
 def _arguments(bank,rows,slots):
-    dense,lengths,flat,indptr=bank
+    dense, lengths, flat, indptr = _resolve_selector_views(*bank)
     if flat is not None:
         width=flat.numel()//rows
         return (flat,indptr,flat),(0,flat.stride(0),indptr.stride(0),0,width,flat.numel(),slots,True)

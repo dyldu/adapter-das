@@ -11,9 +11,60 @@ from __future__ import annotations
 import torch
 
 from hcu_adapter.infra.hcu_env import enabled
+from hcu_adapter.infra.kill_switch import op_disabled
 
 
 SUPPORTED_ARCHES = frozenset({'gfx936', 'gfx938'})
+
+
+def _step_cache(q):
+    """Reuse versioned inputs only within one eager forward and stream.
+
+    A warmup or a different graph can share the same forward context and
+    static input addresses. Each capture must record its own selector and
+    plan construction so that replay reads the current device values.
+    """
+    if op_disabled('vllm_mla_step_hoist'):
+        return None
+    try:
+        from vllm.forward_context import get_forward_context, is_forward_context_available
+        if not is_forward_context_available():
+            return None
+        ctx = get_forward_context()
+    except Exception:
+        return None
+    stream = None
+    if q.is_cuda:
+        if q.device.index != torch.cuda.current_device() or torch.cuda.is_current_stream_capturing():
+            return None
+        stream = torch.cuda.current_stream(q.device)
+    cache = getattr(ctx, '_hcu_mla_decode_step_cache', None)
+    if cache is None or cache.get('stream') != stream:
+        cache = {'stream': stream, 'sel': {}, 'plan': {}, 'refs': []}
+        try:
+            setattr(ctx, '_hcu_mla_decode_step_cache', cache)
+        except (AttributeError, TypeError):
+            return None
+    return cache
+
+
+def _tensor_id_key(tensors, extra_fields):
+    key = []
+    for t in tensors:
+        if t is None:
+            key.append(None)
+        else:
+            if isinstance(t, torch.Tensor) and torch.is_inference(t):
+                # Inference tensors have no version counter; avoid its exception.
+                return None
+            try:
+                version = t._version
+            except RuntimeError:
+                # Strong references prevent address reuse, not in-place writes.
+                # Inference tensors need an explicit generation before reuse.
+                return None
+            key.append((id(t), t.data_ptr(), tuple(t.shape), tuple(t.stride()), version))
+    return tuple(key) + extra_fields
 
 
 def _supported_device(q):
@@ -28,7 +79,7 @@ def _cache_supported(cache, q):
     return (isinstance(cache, torch.Tensor) and cache.ndim == 3
             and cache.shape[0] > 0 and cache.shape[1] in (32, 64, 128)
             and cache.shape[2] == 584 and cache.dtype == torch.uint8
-            and cache.device == q.device and cache.stride(2) == 1
+            and not cache.is_neg() and cache.device == q.device and cache.stride(2) == 1
             and cache.stride(1) == 584
             and cache.stride(0) >= cache.shape[1] * 584)
 
@@ -107,9 +158,8 @@ def try_decode(*, q, kv_cache, swa_k_cache, swa_only, topk_indices, topk_lens,
 
     BF16 output owes the caller its inverse-RoPE (return 0). MXFP8 delegates
     inverse-RoPE/quantization to the original core epilogue (return every row).
-    A fresh plan per invocation prevents stale lengths across layers, warmup,
-    capture and forwards. Supported native descriptors are recomputed from
-    current counts; other contracts retain the native generator.
+    Eager calls can reuse plan tensors for unchanged versioned counts. Every
+    invocation gets its own metadata wrapper. Graphs build their own plans.
     """
     if ((head_dim, nope_head_dim, rope_head_dim) != (512, 448, 64)
             or q.ndim != 3 or not 0 < q.shape[1] <= 128 or q.shape[0] == 0
@@ -132,7 +182,10 @@ def try_decode(*, q, kv_cache, swa_k_cache, swa_only, topk_indices, topk_lens,
                 or inv_rope_positions is None or inv_rope_cos_sin_cache is None):
             return None
         data, scales = output_mxfp8
-        if (data.shape != (rows, heads * 512) or scales.shape != (rows, heads * 16)
+        # The packed epilogue consumes raw storage and cannot apply view bits.
+        if (data.is_neg() or scales.is_neg() or inv_rope_positions.is_neg()
+                or inv_rope_cos_sin_cache.is_neg()
+                or data.shape != (rows, heads * 512) or scales.shape != (rows, heads * 16)
                 or data.dtype != torch.float8_e4m3fn or scales.dtype != torch.uint8
                 or data.device != q.device or scales.device != q.device
                 or data.stride(-1) != 1 or scales.stride(-1) != 1
@@ -147,33 +200,82 @@ def try_decode(*, q, kv_cache, swa_k_cache, swa_only, topk_indices, topk_lens,
           or output.device != q.device or output.stride(-1) != 1):
         return None
 
-    paired = None
-    if not swa_only and enabled(_FUSED_SELECTORS_ENV):
-        from .mla_selector_pair_triton import try_selector_banks
-        paired = try_selector_banks(
-            (swa_indices, swa_lens, swa_ragged_indices, swa_ragged_indptr),
-            (topk_indices, topk_lens, topk_ragged_indices, topk_ragged_indptr),
-            rows, swa_k_cache.shape[0] * swa_k_cache.shape[1],
-            kv_cache.shape[0] * kv_cache.shape[1])
-    if paired is not None:
-        (main_ids, main_lens), (extra_ids, extra_lens) = paired
+    step_cache = _step_cache(q)
+    main_slots = swa_k_cache.shape[0] * swa_k_cache.shape[1]
+    extra_slots = 0 if swa_only else kv_cache.shape[0] * kv_cache.shape[1]
+    main_t = (swa_indices, swa_lens, swa_ragged_indices, swa_ragged_indptr)
+    extra_t = (topk_indices, topk_lens, topk_ragged_indices, topk_ragged_indptr)
+    main_key = _tensor_id_key(main_t, (rows, main_slots)) if step_cache is not None else None
+    extra_key = (_tensor_id_key(extra_t, (rows, extra_slots))
+                 if (step_cache is not None and not swa_only) else None)
+
+    cached_main = (step_cache['sel'].get(main_key)
+                   if step_cache is not None and main_key is not None else None)
+    cached_extra = (step_cache['sel'].get(extra_key)
+                    if (step_cache is not None and extra_key is not None and not swa_only) else None)
+
+    if cached_main is not None and (swa_only or cached_extra is not None):
+        main_ids, main_lens = cached_main
+        extra_ids, extra_lens = (None, None) if swa_only else cached_extra
+    elif cached_main is not None and not swa_only:
+        # SWA selectors already computed once this step; compact only the new TopK bank.
+        main_ids, main_lens = cached_main
+        extra_ids, extra_lens = _selectors(topk_indices, topk_lens, topk_ragged_indices,
+            topk_ragged_indptr, rows, extra_slots)
+        if extra_key is not None:
+            step_cache['sel'][extra_key] = (extra_ids, extra_lens)
+            step_cache['refs'].append(extra_t)
     else:
-        main_ids, main_lens = _selectors(swa_indices, swa_lens, swa_ragged_indices,
-            swa_ragged_indptr, rows, swa_k_cache.shape[0] * swa_k_cache.shape[1])
-        extra_ids, extra_lens = None, None
-        if not swa_only:
-            extra_ids, extra_lens = _selectors(topk_indices, topk_lens, topk_ragged_indices,
-                topk_ragged_indptr, rows, kv_cache.shape[0] * kv_cache.shape[1])
+        paired = None
+        if not swa_only and cached_extra is None and enabled(_FUSED_SELECTORS_ENV):
+            from .mla_selector_pair_triton import try_selector_banks
+            paired = try_selector_banks(main_t, extra_t, rows, main_slots, extra_slots)
+        if paired is not None:
+            (main_ids, main_lens), (extra_ids, extra_lens) = paired
+        else:
+            main_ids, main_lens = _selectors(swa_indices, swa_lens, swa_ragged_indices,
+                swa_ragged_indptr, rows, main_slots)
+            if swa_only:
+                extra_ids, extra_lens = None, None
+            elif cached_extra is not None:
+                extra_ids, extra_lens = cached_extra
+            else:
+                extra_ids, extra_lens = _selectors(topk_indices, topk_lens, topk_ragged_indices,
+                    topk_ragged_indptr, rows, extra_slots)
+        if step_cache is not None:
+            if main_key is not None:
+                step_cache['sel'][main_key] = (main_ids, main_lens)
+                step_cache['refs'].append(main_t)
+            if not swa_only and extra_key is not None and cached_extra is None:
+                step_cache['sel'][extra_key] = (extra_ids, extra_lens)
+                step_cache['refs'].append(extra_t)
     # DTK D512 native decode consumes H64/H128. Pad queries/sinks only, so TP
     # slices (H4/H8/H16/...) use the same packed cache without any KV gather.
     native_heads = 64 if heads <= 64 else 128
     from .mla_decode_io_triton import native_query_and_sink, try_mask_copy
     queries, sink = native_query_and_sink(q, attn_sink, native_heads)
     from .mla_native_plan_triton import prepare_native_plan
-    metadata = prepare_native_plan(main_lens, extra_lens, native_heads,
-        main_ids.shape[-1], 0 if extra_ids is None else extra_ids.shape[-1],
-        provider, metadata_factory,
-        (swa_k_cache.shape[1], 0 if swa_only else kv_cache.shape[1]))
+    main_width = main_ids.shape[-1]
+    extra_width = 0 if extra_ids is None else extra_ids.shape[-1]
+    cache_blocks = (swa_k_cache.shape[1], 0 if swa_only else kv_cache.shape[1])
+    metadata = None
+    plan_key = None
+    if step_cache is not None:
+        plan_key = _tensor_id_key(
+            (main_lens, extra_lens),
+            (native_heads, main_width, extra_width, cache_blocks, id(provider), id(metadata_factory)))
+        cached_plan = step_cache['plan'].get(plan_key) if plan_key is not None else None
+        if cached_plan is not None:
+            metadata = metadata_factory()[0]
+            metadata.tile_scheduler_metadata, metadata.num_splits = cached_plan
+    if metadata is None:
+        metadata = prepare_native_plan(main_lens, extra_lens, native_heads,
+            main_width, extra_width, provider, metadata_factory, cache_blocks)
+        if (step_cache is not None and plan_key is not None
+                and isinstance(getattr(metadata, 'tile_scheduler_metadata', None), torch.Tensor)
+                and isinstance(getattr(metadata, 'num_splits', None), torch.Tensor)):
+            step_cache['plan'][plan_key] = (metadata.tile_scheduler_metadata, metadata.num_splits)
+            step_cache['refs'].append((main_lens, extra_lens, provider, metadata_factory))
     result, _ = provider(q=queries, k_cache=swa_k_cache.unsqueeze(-2),
         block_table=None, cache_seqlens=None, head_dim_v=512,
         tile_scheduler_metadata=metadata, softmax_scale=scale,
