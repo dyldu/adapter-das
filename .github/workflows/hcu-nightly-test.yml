@@ -30,6 +30,11 @@ on:
             description: 'pip trusted host'
             required: false
             default: ''
+      checkout_drill:
+        description: '演练：跳过自托管 runner 上的首次 checkout，强制走“换连接重试”那一步'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -94,10 +99,65 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (first attempt)
+        id: checkout
+        if: ${{ inputs.checkout_drill != true }}
+        # 自托管 runner 的出口按连接抽签：抽到坏连接时 git 会拖几分钟到十几分钟，然后在收尾处
+        # 断开（curl 56 GnuTLS recv error -54 / curl 92 HTTP/2 stream CANCEL），动作自带的 3 次
+        # 重试会一起耗尽（2026-12-12 nightly：三次全坏，37 分钟后 job 失败；同一分钟别的 runner
+        # 拉同一个提交只用 2.7 秒）。好连接几秒就完，所以这一步限 4 分钟，没成交给下一步。
+        timeout-minutes: 4
+        continue-on-error: true
+        uses: actions/checkout@v4
         with:
           # 同一 run 内与 image job 同一 ref，镜像和被测代码同源
           persist-credentials: false
+
+      - name: Checkout (retry on fresh connections)
+        # 上一步没拿到树才进来（演练开关跳过上一步时也会进来）。只能内联：仓库里的脚本要等检出
+        # 之后才有。每次重试删掉 .git 重来，等于换一条新连接；单次限 3 分钟：本仓浅克隆的包
+        # 实测 3.1 MB，好连接 3 秒左右拉完，其余都留给慢连接。2026-12-12 在 4 卡 runner 上演练，
+        # 连续 4 次坏连接（都是到 3 分钟才被掐掉），第 5 次慢而走完（2 分 25 秒）；所以次数给到 20，
+        # 单次不能再压短。
+        if: steps.checkout.outcome != 'success'
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ws="$GITHUB_WORKSPACE"
+          ref="$GITHUB_REF_NAME"
+          # 鉴权同 actions/checkout（x-access-token 的 basic 头），只经由本步的环境变量交给 git，
+          # 不写进 .git/config
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 -w0)"
+          # 容器里 workspace 常以别的 uid 挂进来，git 操作会以 dubious ownership 失败
+          git config --global --add safe.directory "$ws"
+          cd "$ws"
+          find . -mindepth 1 -delete
+          ok=0
+          for i in $(seq 1 20); do
+              rm -rf .git
+              git -c advice.defaultBranchName=false init -q
+              git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+              if timeout 180 git -c protocol.version=2 fetch --no-tags --no-recurse-submodules --depth=1 \
+                  origin "+$GITHUB_SHA:refs/remotes/origin/$ref"; then
+                  ok=1
+                  break
+              fi
+              echo "::warning::fetch attempt $i failed; retrying on a new connection"
+              sleep 10
+          done
+          if [ "$ok" != 1 ]; then
+              echo "::error::20 次换连接重试都没拉下 $GITHUB_REPOSITORY@$GITHUB_SHA，需要 runner 管理员看出口网络"
+              exit 1
+          fi
+          git checkout --force -B "$ref" "refs/remotes/origin/$ref"
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+              echo "::error::HEAD 是 $(git rev-parse HEAD)，不是 $GITHUB_SHA"
+              exit 1
+          fi
+          echo "checked out $(git rev-parse --short HEAD) (fetch attempt $i)"
 
       - name: reinstall adapter from source tree
         run: |
@@ -229,8 +289,10 @@ jobs:
             up="$RUNNER_TEMP/sglang-${SGLANG_REF//\//-}"
             rm -rf "$up"
             ok=0
+            # 单次限 20 分钟：坏连接会挂到中途才断，不设限就一直挂着（好连接 15–21 秒；
+            # 2026-12-11 慢而走完的一次约 6.5 分钟）。超时按一次失败算，rm 后换连接重来
             for i in 1 2 3; do
-              if git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$SGLANG_REF" "$SGLANG_REPO_URL" "$up"; then ok=1; break; fi
+              if timeout 1200 git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$SGLANG_REF" "$SGLANG_REPO_URL" "$up"; then ok=1; break; fi
               echo "clone attempt $i failed"; rm -rf "$up"; sleep 30
             done
             [ "$ok" = 1 ] || { echo "::error::拉取上游 sglang 失败：$SGLANG_REPO_URL @ $SGLANG_REF"; exit 1; }
@@ -345,10 +407,65 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (first attempt)
+        id: checkout
+        if: ${{ inputs.checkout_drill != true }}
+        # 自托管 runner 的出口按连接抽签：抽到坏连接时 git 会拖几分钟到十几分钟，然后在收尾处
+        # 断开（curl 56 GnuTLS recv error -54 / curl 92 HTTP/2 stream CANCEL），动作自带的 3 次
+        # 重试会一起耗尽（2026-12-12 nightly：三次全坏，37 分钟后 job 失败；同一分钟别的 runner
+        # 拉同一个提交只用 2.7 秒）。好连接几秒就完，所以这一步限 4 分钟，没成交给下一步。
+        timeout-minutes: 4
+        continue-on-error: true
+        uses: actions/checkout@v4
         with:
           # 同一 run 内与 image job 同一 ref
           persist-credentials: false
+
+      - name: Checkout (retry on fresh connections)
+        # 上一步没拿到树才进来（演练开关跳过上一步时也会进来）。只能内联：仓库里的脚本要等检出
+        # 之后才有。每次重试删掉 .git 重来，等于换一条新连接；单次限 3 分钟：本仓浅克隆的包
+        # 实测 3.1 MB，好连接 3 秒左右拉完，其余都留给慢连接。2026-12-12 在 4 卡 runner 上演练，
+        # 连续 4 次坏连接（都是到 3 分钟才被掐掉），第 5 次慢而走完（2 分 25 秒）；所以次数给到 20，
+        # 单次不能再压短。
+        if: steps.checkout.outcome != 'success'
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ws="$GITHUB_WORKSPACE"
+          ref="$GITHUB_REF_NAME"
+          # 鉴权同 actions/checkout（x-access-token 的 basic 头），只经由本步的环境变量交给 git，
+          # 不写进 .git/config
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 -w0)"
+          # 容器里 workspace 常以别的 uid 挂进来，git 操作会以 dubious ownership 失败
+          git config --global --add safe.directory "$ws"
+          cd "$ws"
+          find . -mindepth 1 -delete
+          ok=0
+          for i in $(seq 1 20); do
+              rm -rf .git
+              git -c advice.defaultBranchName=false init -q
+              git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+              if timeout 180 git -c protocol.version=2 fetch --no-tags --no-recurse-submodules --depth=1 \
+                  origin "+$GITHUB_SHA:refs/remotes/origin/$ref"; then
+                  ok=1
+                  break
+              fi
+              echo "::warning::fetch attempt $i failed; retrying on a new connection"
+              sleep 10
+          done
+          if [ "$ok" != 1 ]; then
+              echo "::error::20 次换连接重试都没拉下 $GITHUB_REPOSITORY@$GITHUB_SHA，需要 runner 管理员看出口网络"
+              exit 1
+          fi
+          git checkout --force -B "$ref" "refs/remotes/origin/$ref"
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+              echo "::error::HEAD 是 $(git rev-parse HEAD)，不是 $GITHUB_SHA"
+              exit 1
+          fi
+          echo "checked out $(git rev-parse --short HEAD) (fetch attempt $i)"
 
       - name: reinstall adapter from source tree
         run: |
@@ -538,10 +655,65 @@ jobs:
       L2_MODELS: ${{ inputs.l2_models || 'q25-05b q3-32b q3-30b-a3b' }}
       LOGD: /root/logs/model_suite
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout (first attempt)
+        id: checkout
+        if: ${{ inputs.checkout_drill != true }}
+        # 自托管 runner 的出口按连接抽签：抽到坏连接时 git 会拖几分钟到十几分钟，然后在收尾处
+        # 断开（curl 56 GnuTLS recv error -54 / curl 92 HTTP/2 stream CANCEL），动作自带的 3 次
+        # 重试会一起耗尽（2026-12-12 nightly：三次全坏，37 分钟后 job 失败；同一分钟别的 runner
+        # 拉同一个提交只用 2.7 秒）。好连接几秒就完，所以这一步限 4 分钟，没成交给下一步。
+        timeout-minutes: 4
+        continue-on-error: true
+        uses: actions/checkout@v4
         with:
           # 同一 run 内与 image job 同一 ref，镜像和被测代码同源
           persist-credentials: false
+
+      - name: Checkout (retry on fresh connections)
+        # 上一步没拿到树才进来（演练开关跳过上一步时也会进来）。只能内联：仓库里的脚本要等检出
+        # 之后才有。每次重试删掉 .git 重来，等于换一条新连接；单次限 3 分钟：本仓浅克隆的包
+        # 实测 3.1 MB，好连接 3 秒左右拉完，其余都留给慢连接。2026-12-12 在 4 卡 runner 上演练，
+        # 连续 4 次坏连接（都是到 3 分钟才被掐掉），第 5 次慢而走完（2 分 25 秒）；所以次数给到 20，
+        # 单次不能再压短。
+        if: steps.checkout.outcome != 'success'
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ws="$GITHUB_WORKSPACE"
+          ref="$GITHUB_REF_NAME"
+          # 鉴权同 actions/checkout（x-access-token 的 basic 头），只经由本步的环境变量交给 git，
+          # 不写进 .git/config
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 -w0)"
+          # 容器里 workspace 常以别的 uid 挂进来，git 操作会以 dubious ownership 失败
+          git config --global --add safe.directory "$ws"
+          cd "$ws"
+          find . -mindepth 1 -delete
+          ok=0
+          for i in $(seq 1 20); do
+              rm -rf .git
+              git -c advice.defaultBranchName=false init -q
+              git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+              if timeout 180 git -c protocol.version=2 fetch --no-tags --no-recurse-submodules --depth=1 \
+                  origin "+$GITHUB_SHA:refs/remotes/origin/$ref"; then
+                  ok=1
+                  break
+              fi
+              echo "::warning::fetch attempt $i failed; retrying on a new connection"
+              sleep 10
+          done
+          if [ "$ok" != 1 ]; then
+              echo "::error::20 次换连接重试都没拉下 $GITHUB_REPOSITORY@$GITHUB_SHA，需要 runner 管理员看出口网络"
+              exit 1
+          fi
+          git checkout --force -B "$ref" "refs/remotes/origin/$ref"
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+              echo "::error::HEAD 是 $(git rev-parse HEAD)，不是 $GITHUB_SHA"
+              exit 1
+          fi
+          echo "checked out $(git rev-parse --short HEAD) (fetch attempt $i)"
 
       - name: reinstall adapter from source tree
         run: |
@@ -673,8 +845,10 @@ jobs:
             up="$RUNNER_TEMP/sglang-${SGLANG_REF//\//-}"
             rm -rf "$up"
             ok=0
+            # 单次限 20 分钟：坏连接会挂到中途才断，不设限就一直挂着（好连接 15–21 秒；
+            # 2026-12-11 慢而走完的一次约 6.5 分钟）。超时按一次失败算，rm 后换连接重来
             for i in 1 2 3; do
-              if git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$SGLANG_REF" "$SGLANG_REPO_URL" "$up"; then ok=1; break; fi
+              if timeout 1200 git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$SGLANG_REF" "$SGLANG_REPO_URL" "$up"; then ok=1; break; fi
               echo "clone attempt $i failed"; rm -rf "$up"; sleep 30
             done
             [ "$ok" = 1 ] || { echo "::error::拉取上游 sglang 失败：$SGLANG_REPO_URL @ $SGLANG_REF"; exit 1; }

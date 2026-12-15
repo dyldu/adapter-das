@@ -78,7 +78,7 @@ def try_scaled_mm(a,w,sa,sw):
     """a[M,K], w[N,K], FP32 token/channel scales; output BF16 or None.
 
     Shape families are bounded by the vendor tile domain, never by one batch
-    size or request length. Unseen capture shapes retain the original provider.
+    size or request length. Captured GEMMs retain the original Triton provider.
     """
     if (not a.is_cuda or a.dtype!=torch.float8_e4m3fn or w.dtype!=a.dtype
         or a.ndim!=2 or w.ndim!=2 or not a.is_contiguous() or not w.is_contiguous()
@@ -93,12 +93,11 @@ def try_scaled_mm(a,w,sa,sw):
     # state also belongs to the current device's stream, not the caller's GPU.
     # Restore the caller even when the provider falls back or raises.
     with torch.cuda.device(a.device):
-        capturing=torch.cuda.is_current_stream_capturing()
-        if capturing and _library.cache_info().currsize==0:return None
+        if torch.cuda.is_current_stream_capturing():return None
         lib=_library()
         if lib is None:return None
         out=torch.empty((m,n),device=a.device,dtype=torch.bfloat16)
         result=lib.hcu_fp8_lt_run(m,n,k,a.data_ptr(),w.data_ptr(),sa.data_ptr(),sw.data_ptr(),
-            out.data_ptr(),torch.cuda.current_stream(a.device).cuda_stream,not capturing)
+            out.data_ptr(),torch.cuda.current_stream(a.device).cuda_stream,1)
         if result<0:raise RuntimeError('FP8 vendor heuristic execution failed')
         return out if result else None

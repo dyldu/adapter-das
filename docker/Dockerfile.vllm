@@ -81,7 +81,11 @@ RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime-serve]"
 
-# 4) 收尾：hcu-runtime 自引用三个子 extra，确认整组已就位
+# 4) vLLM 侧运行时依赖
+RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
+    "hcu-adapter[vllm-runtime]"
+
+# 5) 收尾：hcu-runtime 自引用三个子 extra，确认整组已就位
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime]"
 
