@@ -19,7 +19,7 @@ import weakref
 import torch
 
 
-_LOG = logging.getLogger(__name__)
+_LOG = logging.getLogger('vllm.hcu_adapter')
 _SCOPE = ContextVar("hcu_mla_verify", default=None)
 _MAX_SLOTS = 1 << 24
 _PLANS = {}
@@ -149,8 +149,17 @@ def _capture_scope(q):
     # v0.33 V2 records the FULL model with runtime mode NONE, using a fresh
     # ForwardContext per capture. Its warmup has the same mode but no capture.
     if (getattr(ctx.cudagraph_runtime_mode, 'name', None) not in ('NONE', 'FULL')
-            or ctx.batch_descriptor is not None or ctx.ubatch_slices is not None
-            or not isinstance(ctx.attn_metadata, dict)):
+            or ctx.ubatch_slices is not None or not isinstance(ctx.attn_metadata, dict)):
+        return None
+    # V2 passes None for FULL capture, but set_forward_context constructs a
+    # BatchDescriptor whenever num_tokens is given. Validate the actual token
+    # count and use SWA metadata below to distinguish target from draft.
+    rows = q.shape[0]
+    desc = ctx.batch_descriptor
+    if desc is not None and (
+            getattr(desc, 'num_tokens', None) != rows
+            or getattr(desc, 'num_reqs', None) not in (None, rows // 6)
+            or getattr(desc, 'has_lora', False) or getattr(desc, 'num_active_loras', 0)):
         return None
     layers = ctx.no_compile_layers
     entry = _PLANS.get((os.getpid(), id(layers)))
@@ -163,7 +172,6 @@ def _capture_scope(q):
     scope = getattr(ctx, '_hcu_mla_verify_scope', None)
     if scope is not None:
         return scope
-    rows = q.shape[0]
     # Target verification has one anchor and five proposals. The DFlash
     # proposal graph has five rows per request and must not enter this path.
     swa = next((meta for key, meta in ctx.attn_metadata.items()
