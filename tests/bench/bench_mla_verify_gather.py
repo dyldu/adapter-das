@@ -1,8 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Compare packed FP8 and compact BF16 target verification on one gfx938."""
+"""Compare compact BF16 with and without dedup for target verification on one gfx938."""
 import statistics
-from contextlib import nullcontext
 
 import torch
 from vllm import _custom_ops  # noqa: F401  register the selector operators
@@ -45,17 +44,16 @@ def make_inputs(rows, shared, device):
     )
 
 
-def measure(plan, args, compact):
+def measure(plan, args):
     rows = len(args['q'])
     output = torch.empty_like(args['q'])
 
     def run():
-        with plan.capture(rows) if compact else nullcontext() as scope:
+        with plan.capture(rows) as scope:
             result = mla_sparse_decode_dtk.try_decode(
                 **args, provider=plan.provider, metadata_factory=plan.factory, output=output)
             assert result == 0
-            if compact:
-                assert scope.calls == 1
+            assert scope.calls == 1
 
     for _ in range(3):
         run()
@@ -81,17 +79,18 @@ def main():
     device = torch.device('cuda', torch.cuda.current_device())
     assert qualify_native_plan(device)
     plan = mla_verify_gather_lightop.prepare_verify_gather(device)
-    if plan is None:
-        raise RuntimeError('requires gfx938, native FlashMLA and LightOp dual gather')
+    plain = mla_verify_gather_lightop.prepare_verify_gather(device, allow_dedup=False)
+    if plan is None or not plan.dedup or plain is None:
+        raise RuntimeError('requires gfx938, native FlashMLA and LightOp dual and dedup gather')
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    print('rows pattern fp8_us bf16_us time_delta relative_L2')
+    print('rows pattern plain_us dedup_us time_delta relative_L2')
     with torch.cuda.stream(stream):
         for rows in (60, 72, 96, 144, 252):
             for shared in (True, False):
                 args = make_inputs(rows, shared, device)
-                expected, base = measure(plan, args, False)
-                actual, new = measure(plan, args, True)
+                expected, base = measure(plain, args)
+                actual, new = measure(plan, args)
                 error = (actual.float() - expected.float()).norm() / expected.float().norm()
                 assert error < .01, (rows, shared, error)
                 print(rows, 'shared' if shared else 'random', f'{base:.2f} {new:.2f}',
