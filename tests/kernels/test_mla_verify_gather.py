@@ -195,6 +195,36 @@ def worker(monkeypatch, case):
     return cfg, ctx, swa
 
 
+@pytest.mark.parametrize("requests", [None, 10])
+def test_v2_generated_batch_descriptor_allows_target(worker, case, requests):
+    _, ctx, _ = worker
+    _, args = case
+    ctx.batch_descriptor = NS(num_tokens=60, num_reqs=requests, has_lora=False, num_active_loras=0)
+    assert verify.try_gather(**args) is not None
+    assert ctx._hcu_mla_verify_scope.calls == 1
+
+
+@pytest.mark.parametrize("field,value", [
+    ("num_tokens", 54), ("num_reqs", 12), ("has_lora", True), ("num_active_loras", 1),
+])
+def test_conflicting_batch_descriptor_rejected(worker, case, field, value):
+    _, ctx, _ = worker
+    plan, args = case
+    ctx.batch_descriptor = NS(num_tokens=60, num_reqs=None, has_lora=False, num_active_loras=0)
+    setattr(ctx.batch_descriptor, field, value)
+    assert verify.try_gather(**args) is None
+    plan.op.assert_not_called()
+
+
+def test_draft_with_matching_descriptor_still_skips(worker, case):
+    _, ctx, swa = worker
+    plan, args = case
+    ctx.batch_descriptor = NS(num_tokens=60, num_reqs=None, has_lora=False, num_active_loras=0)
+    swa.num_decodes = 12
+    assert verify.try_gather(**args) is None
+    plan.op.assert_not_called()
+
+
 def test_registration_follows_owner_and_capture(worker, case, monkeypatch):
     cfg, ctx, _ = worker
     plan, args = case
