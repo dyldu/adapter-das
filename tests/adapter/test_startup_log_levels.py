@@ -117,6 +117,7 @@ PER_PROCESS = {
     "kernels/mla_native_plan_triton.py qualify_native_plan HCU FlashMLA plan preflight found an inc",
     "kernels/mla_native_plan_triton.py qualify_native_plan HCU FlashMLA plan preflight found differ",
     "kernels/mla_selectors_triton.py _latch 'triton fast launch fallback: ' + msg",
+    "kernels/mla_verify_gather_lightop.py _check_numerics V4.1 compact verify probe mismatch (dedu",
     "prefill_cp.py _patch_zigzag_module CPDBG[%s r%s] in(%s) out(%s)",
     "prefill_cp.py _patch_zigzag_module HCU prefill-CP bridge: CPDBG instrumenta",
     "prefill_cp.py _wrap_forward_cuda HCU prefill-CP bridge: CP chunked extend",
