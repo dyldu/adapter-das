@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import os
 import weakref
@@ -32,13 +32,25 @@ class _Scratch:
     factory: object
     rows: int
     stream: object
+    dedup: bool
+    banks: dict = field(default_factory=dict)
     calls: int = 0
 
-    def bank(self, cache, ids, lengths):
+    def bank(self, name, cache, ids, lengths):
         page = cache.shape[1]
         dst = cache.new_empty((self.rows, ids.shape[2], 1, 512), dtype=torch.bfloat16)
-        return (cache.unsqueeze(2), ids[:, 0], lengths, dst,
-                torch.empty_like(ids), page)
+        args = (cache.unsqueeze(2), ids[:, 0], lengths, dst, torch.empty_like(ids), page)
+        if not self.dedup:
+            return args
+        slots = cache.shape[0] * page
+        table = self.banks.get(name)
+        if table is None or table[0].numel() < slots:
+            # Always record initialization in this graph. Two int64 epoch
+            # counters per pool let subsequent layers reuse the same table.
+            table = (cache.new_zeros(slots, dtype=torch.long),
+                     cache.new_zeros(2, dtype=torch.long))
+            self.banks[name] = table
+        return (*args, *table)
 
 
 @dataclass(frozen=True)
@@ -48,13 +60,14 @@ class VerifyGather:
     provider: object
     factory: object
     device: torch.device
+    dedup: bool = False
 
     @contextmanager
     def capture(self, rows):
         # A fresh scope per warmup and per real capture prevents graph-pool
         # allocations from escaping to another replay or stream.
         scope = _Scratch(self.op, self.provider, self.factory, rows,
-                         torch.cuda.current_stream(self.device))
+                         torch.cuda.current_stream(self.device), self.dedup)
         token = _SCOPE.set(scope)
         try:
             yield scope
@@ -118,7 +131,7 @@ def qualify_verify_gather(config, device):
     plan = prepare_verify_gather(device)
     if plan is not None:
         _PLANS[key] = ref, plan
-        _LOG.info("Qualified V4.1 DSpark compact KV gather on %s", device)
+        _LOG.info("Qualified V4.1 DSpark compact KV gather on %s, dedup=%s", device, plan.dedup)
 
 
 def _capture_context(q):
@@ -160,7 +173,7 @@ def _capture_scope(q):
             or getattr(swa, 'num_prefill_tokens', None) != 0):
         return None
     scope = _Scratch(plan.op, plan.provider, plan.factory, rows,
-                     torch.cuda.current_stream(q.device))
+                     torch.cuda.current_stream(q.device), plan.dedup)
     ctx._hcu_mla_verify_scope = scope
     return scope
 
@@ -187,8 +200,8 @@ def try_gather(q, main, extra, main_ids, extra_ids, main_lens, extra_lens, provi
             or not _supported(extra, extra_ids, extra_lens, 512, scope.rows, q.device)
             or torch.cuda.current_stream(q.device) != scope.stream):
         return None
-    a = scope.bank(main, main_ids, main_lens)
-    b = scope.bank(extra, extra_ids, extra_lens)
+    a = scope.bank('swa', main, main_ids, main_lens)
+    b = scope.bank('topk', extra, extra_ids, extra_lens)
     # Once dispatched, vendor errors must propagate. Never retry a device fault.
     scope.op(*a, *b)
     scope.calls += 1
@@ -204,7 +217,7 @@ def _unsupported_layout(error):
 
 
 @torch.inference_mode()
-def prepare_verify_gather(device):
+def prepare_verify_gather(device, *, allow_dedup=True):
     """Check the installed LightOp/FlashMLA pair outside capture, once per runner."""
     from hcu_adapter.bridges.vllm_flashmla_decode import selected_mode, _native_provider
 
@@ -216,51 +229,71 @@ def prepare_verify_gather(device):
         return None
     try:
         from lightop import op
-        gather = op.dsv4_gather_upconvert_dual_k_cache_paged
         provider, factory = _native_provider()
     except (AttributeError, ImportError, OSError):
         return None
-    if not callable(gather):
-        return None
-    with torch.cuda.device(device):
+    return _select_gather(op, provider, factory, device, allow_dedup)
+
+
+def _select_gather(op, provider, factory, device, allow_dedup):
+    # Keep the original compact implementation when an older LightOp build
+    # lacks dedup or when the capability probe rejects its ABI or numerics.
+    if allow_dedup:
+        gather = getattr(op, 'dsv4_gather_upconvert_dual_dedup_k_cache_paged', None)
+        if callable(gather):
+            plan = _probe(VerifyGather(gather, provider, factory, device, dedup=True))
+            if plan is not None:
+                return plan
+    gather = getattr(op, 'dsv4_gather_upconvert_dual_k_cache_paged', None)
+    if callable(gather):
+        return _probe(VerifyGather(gather, provider, factory, device))
+    return None
+
+
+def _probe(plan):
+    with torch.cuda.device(plan.device):
         if torch.cuda.is_current_stream_capturing():
             return None
-        plan = VerifyGather(gather, provider, factory, device)
-        # Equal physical IDs in different pools must not alias. With q=0
-        # the three valid entries have equal mass, including duplicate #1.
-        q = torch.zeros(60, 64, 512, device=device, dtype=torch.bfloat16)
-        caches, ids, lengths = [], [], []
-        for page, width, count, fp8 in ((32, 128, 2, 56), (64, 512, 1, 68)):
-            raw = torch.zeros(2, page * 584, dtype=torch.uint8, device=device)
-            raw[:, :page * 576].view(2, page, 576)[..., :448].fill_(fp8)
-            raw[:, page * 576:].fill_(127)
-            caches.append(raw.view(2, page, 584))
-            ids.append(torch.ones(60, 1, width, device=device, dtype=torch.int32))
-            lengths.append(torch.full((60,), count, device=device, dtype=torch.int32))
-        try:
-            with plan.capture(60):
-                a, b, ia, ib = try_gather(q, *caches, *ids, *lengths, provider, factory)
-            out, _ = provider(
-                q=q.unsqueeze(1), k_cache=a.unsqueeze(2),
-                extra_k_cache=b.unsqueeze(2), indices=ia, extra_indices_in_kvcache=ib,
-                topk_length=lengths[0], extra_topk_length=lengths[1],
-                block_table=None, cache_seqlens=None, head_dim_v=512,
-                tile_scheduler_metadata=factory()[0], is_fp8_kvcache=False, causal=False)
-        except (TypeError, NotImplementedError, AssertionError) as error:
-            _LOG.warning("V4.1 compact verify unavailable, retaining FP8: %s", error)
-            return None
-        except RuntimeError as error:
-            # Some older vendor builds expose this ABI but reject sparse
-            # BF16 in a host-side capability check. Never hide device errors.
-            if not _unsupported_layout(error):
-                raise
-            _LOG.warning("V4.1 compact verify unavailable, retaining FP8: %s", error)
-            return None
-        if (not isinstance(out, torch.Tensor) or out.shape != (60, 1, 64, 512)
-                or out.dtype != q.dtype or out.device != q.device
-                or not torch.allclose(out[..., :448].float(), torch.full_like(
-                    out[..., :448], 5 / 3, dtype=torch.float32), atol=0.01, rtol=0)
-                or torch.count_nonzero(out[..., 448:]).item()):
-            _LOG.warning("V4.1 compact verify probe mismatch, retaining FP8")
-            return None
-        return plan
+        return _check_numerics(plan)
+
+
+def _check_numerics(plan):
+    provider, factory, device = plan.provider, plan.factory, plan.device
+    # Equal physical IDs in different pools must not alias. With q=0
+    # the three valid entries have equal mass, including duplicate #1.
+    q = torch.zeros(60, 64, 512, device=device, dtype=torch.bfloat16)
+    caches, ids, lengths = [], [], []
+    for page, width, count, fp8 in ((32, 128, 2, 56), (64, 512, 1, 68)):
+        raw = torch.zeros(2, page * 584, dtype=torch.uint8, device=device)
+        raw[:, :page * 576].view(2, page, 576)[..., :448].fill_(fp8)
+        raw[:, page * 576:].fill_(127)
+        caches.append(raw.view(2, page, 584))
+        ids.append(torch.ones(60, 1, width, device=device, dtype=torch.int32))
+        lengths.append(torch.full((60,), count, device=device, dtype=torch.int32))
+    try:
+        with plan.capture(60):
+            a, b, ia, ib = try_gather(q, *caches, *ids, *lengths, provider, factory)
+        out, _ = provider(
+            q=q.unsqueeze(1), k_cache=a.unsqueeze(2),
+            extra_k_cache=b.unsqueeze(2), indices=ia, extra_indices_in_kvcache=ib,
+            topk_length=lengths[0], extra_topk_length=lengths[1],
+            block_table=None, cache_seqlens=None, head_dim_v=512,
+            tile_scheduler_metadata=factory()[0], is_fp8_kvcache=False, causal=False)
+    except (TypeError, NotImplementedError, AssertionError) as error:
+        _LOG.warning("V4.1 compact verify unavailable (dedup=%s): %s", plan.dedup, error)
+        return None
+    except RuntimeError as error:
+        # Some older vendor builds expose this ABI but reject sparse
+        # BF16 in a host-side capability check. Never hide device errors.
+        if not _unsupported_layout(error):
+            raise
+        _LOG.warning("V4.1 compact verify unavailable (dedup=%s): %s", plan.dedup, error)
+        return None
+    if (not isinstance(out, torch.Tensor) or out.shape != (60, 1, 64, 512)
+            or out.dtype != q.dtype or out.device != q.device
+            or not torch.allclose(out[..., :448].float(), torch.full_like(
+                out[..., :448], 5 / 3, dtype=torch.float32), atol=0.01, rtol=0)
+            or torch.count_nonzero(out[..., 448:]).item()):
+        _LOG.warning("V4.1 compact verify probe mismatch (dedup=%s)", plan.dedup)
+        return None
+    return plan

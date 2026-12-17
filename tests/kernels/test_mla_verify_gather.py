@@ -4,6 +4,7 @@
 test_mla_sparse_decode.py alongside the independent FP64 reader.
 """
 import sys
+from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -122,6 +123,55 @@ def test_missing_lightop_symbol_falls_back(monkeypatch, installed):
 ])
 def test_only_known_vendor_layout_rejections_can_fall_back(error, unsupported):
     assert verify._unsupported_layout(error) is unsupported
+
+
+def test_two_pools_reuse_only_inside_the_same_forward(case):
+    plan, args = case
+    plan = replace(plan, dedup=True)
+    assert verify.try_gather(**args) is None
+    with plan.capture(60):
+        main, extra, ia, ib = verify.try_gather(**args)
+        assert main.shape == (60, 128, 512) and extra.shape == (60, 512, 512)
+        assert ia.shape == args["main_ids"].shape and ib.shape == args["extra_ids"].shape
+        first = plan.op.call_args.args
+        assert first[6].numel() == 6 * 32 and first[14].numel() == 7 * 64
+        assert first[7].tolist() == first[15].tolist() == [0, 0]
+        assert first[7] is not first[15]
+        with plan.capture(60):
+            verify.try_gather(**args)
+            assert plan.op.call_args.args[6] is not first[6]
+        args["extra"] = torch.empty(9, 64, 584, dtype=torch.uint8)
+        verify.try_gather(**args)
+        second = plan.op.call_args.args
+        assert second[6] is first[6] and second[7] is first[7]
+        assert second[14].numel() == 9 * 64 and second[15] is not first[15]
+    assert verify.try_gather(**args) is None
+    assert plan.op.call_count == 3
+
+
+@pytest.mark.parametrize("reason", ["missing", "disabled", "rejected", "qualified", "fault"])
+def test_probe_only_falls_back_on_missing_or_rejected_dedup(reason, monkeypatch):
+    op = NS(dsv4_gather_upconvert_dual_k_cache_paged=Mock())
+    if reason != "missing":
+        op.dsv4_gather_upconvert_dual_dedup_k_cache_paged = Mock()
+    attempts = []
+
+    def probe(plan):
+        attempts.append(plan.dedup)
+        if plan.dedup and reason == "fault":
+            raise RuntimeError("device fault")
+        return None if plan.dedup and reason == "rejected" else plan
+
+    monkeypatch.setattr(verify, "_probe", probe)
+    args = op, object(), object(), torch.device("cpu"), reason != "disabled"
+    if reason == "fault":
+        with pytest.raises(RuntimeError, match="device fault"):
+            verify._select_gather(*args)
+        assert attempts == [True]
+        return
+    plan = verify._select_gather(*args)
+    assert plan.dedup == (reason == "qualified")
+    assert attempts == ([True, False] if reason == "rejected" else [plan.dedup])
 
 
 class Compilation:

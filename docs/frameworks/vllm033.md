@@ -232,7 +232,7 @@ remain authoritative. Signature compatibility alone does not qualify a device
 or whole model. See `tests/adapter/test_sparse_flashmla_optional_abi.py` and
 `tests/vendor/test_hy4_sparse_flashmla.py` for separate contracts and native gates.
 
-## V4.1 DSpark 验证阶段的紧凑 KV 与 BF16 MLA
+## V4.1 DSpark 验证阶段的紧凑 KV、池内去重与 BF16 MLA
 
 在 gfx938 单机 TP1、DP8、EP8、DeepEP 低延迟和 V4.1 W4A8 下，Adapter 可在
 V2 目标模型的 FULL 解码图中启用紧凑 KV。每个请求包含一个锚点和五个概率采样的
@@ -243,6 +243,10 @@ DSpark 草稿。无需更改插件、模型权重、传输格式或启动参数�
 
 * 输入仍是每个位置 584 字节的分页缓存。只将当前 SWA 和 TopK 选中的位置转为
   BF16，按各自的物理页跨度寻址。两个池分别重建紧凑索引，保留重复项和顺序。
+* 优先使用 LightOp 的双池去重接口。同一层同一池的重复物理位置只读取并
+  转换一次，多个索引仍会分别参与 softmax。两池的归属表和计数器相互独立，
+  初始化在图内记录，跨层更新轮次，回放从当前 KV 重建数据。缺少去重接口或
+  去重探针未通过时仍可使用普通双池收集。
 * 仅在对应模型的验证图中生效。每次回放都读取当前索引和 KV。预填充、草稿图、
   自适应验证、LoRA、休眠和微批次继续使用原路径。
 * 范围为每卡 60 至 252 行且为 6 的倍数，64 个查询头、头维 512、SWA 选择宽度
@@ -257,4 +261,4 @@ DSpark 草稿。无需更改插件、模型权重、传输格式或启动参数�
 在同一张卡用 `python3 tests/bench/bench_mla_verify_gather.py` 比较图回放。
 固定每请求 6 行、每页 32 个位置、SWA 宽度 128、TopK 宽度 512。
 `shared` 表示同一请求共享 TopK，`random` 则逐行采样。脚本检查确实命中
-紧凑分支，比较两种输出的相对 L2 误差，报告 8 组各 21 次回放的耗时中位数。
+去重分支，对比普通与去重双池收集的相对 L2 误差，报告 8 组各 21 次回放的耗时中位数。

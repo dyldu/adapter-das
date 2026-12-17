@@ -541,16 +541,16 @@ def test_native_decode_logical_views_match_materialized_inputs(native_provider, 
 
 
 @pytest.mark.parametrize("extra_page", [32, 64])
-def test_compact_verify_graph_preserves_softmax(native_provider, extra_page):
+def test_compact_verify_graph_reuses_rows_but_preserves_softmax(native_provider, extra_page):
     from hcu_adapter.kernels import mla_verify_gather_lightop as verify
 
     if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx938"):
         pytest.skip("compact verify is qualified for gfx938 only")
     op = getattr(pytest.importorskip("lightop"), "op", None)
-    if not hasattr(op, "dsv4_gather_upconvert_dual_k_cache_paged"):
-        pytest.skip("installed LightOp lacks dual gather")
+    if not hasattr(op, "dsv4_gather_upconvert_dual_dedup_k_cache_paged"):
+        pytest.skip("installed LightOp lacks dual dedup gather")
     plan = verify.prepare_verify_gather(torch.device("cuda:0"))
-    assert plan is not None
+    assert plan is not None and plan.dedup
     provider, factory = native_provider
     rows = 72
     a = arguments(rows=rows, device="cuda")
@@ -573,6 +573,9 @@ def test_compact_verify_graph_preserves_softmax(native_provider, extra_page):
                 assert kernel.try_decode(**a, provider=provider, metadata_factory=factory,
                                          epilogue=None) == 0
             assert scope.calls == 2
+            banks = scope.banks
+            assert set(banks) == {"swa", "topk"}
+            assert banks["swa"][0] is not banks["topk"][0]
 
     run()
     graph = torch.cuda.CUDAGraph()
