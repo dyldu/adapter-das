@@ -538,3 +538,55 @@ def test_native_decode_logical_views_match_materialized_inputs(native_provider, 
         a['topk_lens'][:-1].add_(1)
         graph.replay()
         assert_decode_numerics(a)
+
+
+@pytest.mark.parametrize("extra_page", [32, 64])
+def test_compact_verify_graph_reuses_rows_but_preserves_softmax(native_provider, extra_page):
+    from hcu_adapter.kernels import mla_verify_gather_lightop as verify
+
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx938"):
+        pytest.skip("compact verify is qualified for gfx938 only")
+    op = getattr(pytest.importorskip("lightop"), "op", None)
+    if not hasattr(op, "dsv4_gather_upconvert_dual_dedup_k_cache_paged"):
+        pytest.skip("installed LightOp lacks dual dedup gather")
+    plan = verify.prepare_verify_gather(torch.device("cuda:0"))
+    assert plan is not None
+    provider, factory = native_provider
+    rows = 72
+    a = arguments(rows=rows, device="cuda")
+    a["q"].normal_(std=.2)
+    extra = caches(pages=7, page=extra_page, device="cuda")[1]
+    # Pages may be interleaved with other layers in real KV allocations.
+    storage = extra.new_full((extra.shape[0], 2, extra_page, 584), 255)
+    a["kv_cache"] = storage[:, 1].copy_(extra)
+    slots = extra.shape[0] * extra_page
+    dense, lens = selectors(rows, 512, slots, "cuda")
+    a.update(topk_indices=dense, topk_lens=lens)
+    # Repeated rows, asymmetric bank lengths, sentinels and fully empty rows.
+    a["swa_lens"][::3] = 0
+    a["topk_lens"][::5] = 0
+    a["topk_indices"][1:6].copy_(dense[:1].expand(5, -1))
+
+    def run():
+        with plan.capture(rows) as scope:
+            for _ in range(2):
+                assert kernel.try_decode(**a, provider=provider, metadata_factory=factory,
+                                         epilogue=None) == 0
+            assert scope.calls == 2
+            banks = scope.banks
+            assert set(banks) == {"swa", "topk"}
+            assert banks["swa"][0] is not banks["topk"][0]
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for step in range(3):
+        graph.replay()
+        assert_decode_numerics(a)
+        a["output"].fill_(float("nan"))
+        a["q"].add_(.01)
+        dense.add_(17).remainder_(slots)
+        lens.copy_(lens.roll(1))
+        a["swa_indices"].copy_(a["swa_indices"].roll(5, dims=0))
+        a["kv_cache"].copy_(extra.roll(step + 1, dims=0))

@@ -3,8 +3,8 @@
 
 """Native sparse decode over vLLM's page-flat 584-byte fp8_ds_mla caches.
 
-Only selectors/Q-head padding are materialized. KV bytes stay in place; no KV
-BF16 gather and no numerical reference implementation are used in production.
+Packed FP8 is the default. Qualified V4.1 target verify graphs can reuse
+selected rows through a compact BF16 workspace without changing the KV layout.
 """
 from __future__ import annotations
 
@@ -258,9 +258,18 @@ def try_decode(*, q, kv_cache, swa_k_cache, swa_only, topk_indices, topk_lens,
     main_width = main_ids.shape[-1]
     extra_width = 0 if extra_ids is None else extra_ids.shape[-1]
     cache_blocks = (swa_k_cache.shape[1], 0 if swa_only else kv_cache.shape[1])
+    compact = None
+    if not swa_only and output_mxfp8 is None:
+        from .mla_verify_gather_lightop import try_gather
+        compact = try_gather(q, swa_k_cache, kv_cache, main_ids, extra_ids,
+                             main_lens, extra_lens, provider, metadata_factory)
     metadata = None
     plan_key = None
-    if step_cache is not None:
+    if compact is not None:
+        swa_k_cache, kv_cache, main_ids, extra_ids = compact
+        # A BF16 scheduler must never consume a cached packed-FP8 plan.
+        metadata = metadata_factory()[0]
+    elif step_cache is not None:
         plan_key = _tensor_id_key(
             (main_lens, extra_lens),
             (native_heads, main_width, extra_width, cache_blocks, id(provider), id(metadata_factory)))
@@ -279,7 +288,7 @@ def try_decode(*, q, kv_cache, swa_k_cache, swa_only, topk_indices, topk_lens,
     result, _ = provider(q=queries, k_cache=swa_k_cache.unsqueeze(-2),
         block_table=None, cache_seqlens=None, head_dim_v=512,
         tile_scheduler_metadata=metadata, softmax_scale=scale,
-        causal=False, is_fp8_kvcache=True, indices=main_ids,
+        causal=False, is_fp8_kvcache=compact is None, indices=main_ids,
         topk_length=main_lens, attn_sink=sink,
         extra_k_cache=None if swa_only else kv_cache.unsqueeze(-2),
         extra_indices_in_kvcache=extra_ids, extra_topk_length=extra_lens)
