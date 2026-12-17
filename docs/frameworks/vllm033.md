@@ -232,18 +232,19 @@ remain authoritative. Signature compatibility alone does not qualify a device
 or whole model. See `tests/adapter/test_sparse_flashmla_optional_abi.py` and
 `tests/vendor/test_hy4_sparse_flashmla.py` for separate contracts and native gates.
 
-## V4.1 DSpark 验证阶段的 KV 去重
+## V4.1 DSpark 验证阶段的紧凑 KV 与 BF16 MLA
 
-在 gfx938 上，配套插件可以在目标模型的六行验证图中启用
-`mla_verify_gather_lightop.prepare_verify_gather`。单独安装 Adapter 时保持原有
-FP8 解码。插件在捕获前检查 LightOp 双池去重接口和 FlashMLA 的 BF16 稀疏解码，
-用两池同编号、不同数值及重复索引验证归一化结果。缺少接口或数值校验未通过时
-保留原路径。执行期间的设备异常会直接上报。
+在 gfx938 单机 TP1、DP8、EP8、DeepEP 低延迟和 V4.1 W4A8 下，Adapter 可在
+V2 目标模型的 FULL 解码图中启用紧凑 KV。每个请求包含一个锚点和五个概率采样的
+DSpark 草稿。无需更改插件、模型权重、传输格式或启动参数。模型加载后先用
+两个池内编号相同、数值不同的条目及重复索引检查 LightOp 双池收集和 FlashMLA
+的 BF16 稀疏解码结果。缺少接口或数值校验未通过时保留原 FP8 路径。
+执行期间的设备异常会直接上报。
 
-* 输入仍是每个位置 584 字节的分页缓存。SWA 和 TopK 分别按各自的物理页跨度寻址，
-  每池只解码一次本层选中的同一物理位置。紧凑索引保留原先的出现次数和顺序。
-* 每个池有独立的归属表和轮次计数。每张图记录一次初始化，图内跨层更新轮次。
-  回放时从当前索引和 KV 重建 BF16 数据，跨层和跨步都不会复用旧 KV 值。
+* 输入仍是每个位置 584 字节的分页缓存。只将当前 SWA 和 TopK 选中的位置转为
+  BF16，按各自的物理页跨度寻址。两个池分别重建紧凑索引，保留重复项和顺序。
+* 仅在对应模型的验证图中生效。每次回放都读取当前索引和 KV。预填充、草稿图、
+  自适应验证、LoRA、休眠和微批次继续使用原路径。
 * 范围为每卡 60 至 252 行且为 6 的倍数，64 个查询头、头维 512、SWA 选择宽度
   128 或 192、TopK 宽度 512、页大小 32 或 64。每池最多 2²⁴ 个位置。
   仅 SWA、MXFP8 输出、小批量、其他设备或非验证图继续调用原有实现。
@@ -256,4 +257,4 @@ FP8 解码。插件在捕获前检查 LightOp 双池去重接口和 FlashMLA 的
 在同一张卡用 `python3 tests/bench/bench_mla_verify_gather.py` 比较图回放。
 固定每请求 6 行、每页 32 个位置、SWA 宽度 128、TopK 宽度 512。
 `shared` 表示同一请求共享 TopK，`random` 则逐行采样。脚本检查确实命中
-去重分支，比较两种输出的相对 L2 误差，报告 8 组各 21 次回放的耗时中位数。
+紧凑分支，比较两种输出的相对 L2 误差，报告 8 组各 21 次回放的耗时中位数。

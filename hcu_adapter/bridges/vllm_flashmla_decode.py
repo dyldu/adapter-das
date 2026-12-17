@@ -172,9 +172,11 @@ def qualify_after_model_load(config, device):
         return
     from hcu_adapter.kernels.mla_decode_rope_triton import qualify_inverse_rope
     from hcu_adapter.kernels.mla_native_plan_triton import qualify_native_plan
+    from hcu_adapter.kernels.mla_verify_gather_lightop import qualify_verify_gather
 
     qualify_native_plan(device)
     qualify_inverse_rope(device)
+    qualify_verify_gather(config, device)
 
 
 def install():

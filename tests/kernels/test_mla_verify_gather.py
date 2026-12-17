@@ -33,27 +33,23 @@ def case(monkeypatch):
     return plan, args
 
 
-def test_two_pools_reuse_only_inside_the_same_forward(case):
+def test_separate_pools_and_fresh_outputs(case):
     plan, args = case
     assert verify.try_gather(**args) is None
-    with plan.capture(60):
+    with plan.capture(60) as scope:
         main, extra, ia, ib = verify.try_gather(**args)
         assert main.shape == (60, 128, 512) and extra.shape == (60, 512, 512)
         assert ia.shape == args["main_ids"].shape and ib.shape == args["extra_ids"].shape
         first = plan.op.call_args.args
-        assert first[6].numel() == 6 * 32 and first[14].numel() == 7 * 64
-        assert first[7].tolist() == first[15].tolist() == [0, 0]
-        assert first[7] is not first[15]
-        with plan.capture(60):
-            verify.try_gather(**args)
-            assert plan.op.call_args.args[6] is not first[6]
-        args["extra"] = torch.empty(9, 64, 584, dtype=torch.uint8)
+        assert len(first) == 12 and first[5] == 32 and first[11] == 64
+        assert first[0].data_ptr() == args["main"].data_ptr()
+        assert first[6].data_ptr() == args["extra"].data_ptr()
         verify.try_gather(**args)
         second = plan.op.call_args.args
-        assert second[6] is first[6] and second[7] is first[7]
-        assert second[14].numel() == 9 * 64 and second[15] is not first[15]
+        assert scope.calls == 2
+        assert all(first[i] is not second[i] for i in (3, 4, 9, 10))
     assert verify.try_gather(**args) is None
-    assert plan.op.call_count == 3
+    assert plan.op.call_count == 2
 
 
 @pytest.mark.parametrize("field", [
@@ -126,3 +122,125 @@ def test_missing_lightop_symbol_falls_back(monkeypatch, installed):
 ])
 def test_only_known_vendor_layout_rejections_can_fall_back(error, unsupported):
     assert verify._unsupported_layout(error) is unsupported
+
+
+class Compilation:
+    def __init__(self):
+        self.static_forward_context = {}
+        self.cudagraph_mode = NS(name="FULL_AND_PIECEWISE")
+
+
+def make_config():
+    return NS(
+        model_config=NS(hf_config=NS(model_type="deepseek_v41"), dtype=torch.bfloat16,
+                        quantization="hcu_dsv41_ct_w4a8"),
+        use_v2_model_runner=True, compilation_config=Compilation(),
+        speculative_config=NS(method="dspark", num_speculative_tokens=5,
+                              draft_sample_method="probabilistic"),
+        parallel_config=NS(
+            tensor_parallel_size=1, pipeline_parallel_size=1, prefill_context_parallel_size=1,
+            decode_context_parallel_size=1, data_parallel_size=8, data_parallel_size_local=8,
+            all2all_backend="deepep_low_latency", enable_expert_parallel=True,
+        ),
+    )
+
+
+@pytest.mark.parametrize("owner,field,value", [
+    (None, "use_v2_model_runner", False),
+    (None, "lora_config", object()),
+    ("model_config", "hf_config", NS(model_type="deepseek_v4")),
+    ("model_config", "quantization", "fp8"),
+    ("model_config", "dtype", torch.float16),
+    ("model_config", "enable_sleep_mode", True),
+    ("model_config", "enforce_eager", True),
+    ("speculative_config", "method", "dflash"),
+    ("speculative_config", "draft_sample_method", "greedy"),
+    ("speculative_config", "num_speculative_tokens", 4),
+    ("speculative_config", "num_speculative_tokens_per_batch_size", {8: 4}),
+    ("speculative_config", "enable_adaptive_verification", True),
+    ("parallel_config", "data_parallel_size_local", 4),
+    ("parallel_config", "data_parallel_size", 16),
+    ("parallel_config", "enable_expert_parallel", False),
+    ("parallel_config", "all2all_backend", "deepep_high_throughput"),
+    ("parallel_config", "tensor_parallel_size", 2),
+    ("parallel_config", "prefill_context_parallel_size", 2),
+    ("parallel_config", "decode_context_parallel_size", 2),
+    ("parallel_config", "pipeline_parallel_size", 2),
+    ("parallel_config", "enable_dbo", True),
+    ("parallel_config", "use_ubatching", True),
+    ("parallel_config", "enable_elastic_ep", True),
+    ("compilation_config", "cudagraph_mode", NS(name="PIECEWISE")),
+])
+def test_worker_admission(owner, field, value):
+    config = make_config()
+    assert verify._matches(config)
+    setattr(getattr(config, owner) if owner else config, field, value)
+    assert not verify._matches(config)
+
+
+@pytest.fixture
+def worker(monkeypatch, case):
+    plan, args = case
+    cfg = make_config()
+    monkeypatch.setattr(verify, "_PLANS", {})
+    monkeypatch.setitem(sys.modules, "vllm", NS(envs=NS(VLLM_BATCH_INVARIANT=False)))
+    monkeypatch.setattr(verify, "prepare_verify_gather", lambda _: plan)
+    verify.qualify_verify_gather(cfg, plan.device)
+    assert len(verify._PLANS) == 1
+    swa = NS(num_decodes=10, num_decode_tokens=60, num_prefill_tokens=0)
+    ctx = NS(no_compile_layers=cfg.compilation_config.static_forward_context,
+             attn_metadata={"layer.swa_cache": swa}, batch_descriptor=None,
+             ubatch_slices=None, cudagraph_runtime_mode=NS(name="NONE"))
+    monkeypatch.setattr(verify, "_capture_context", lambda _: ctx)
+    return cfg, ctx, swa
+
+
+def test_registration_follows_owner_and_capture(worker, case, monkeypatch):
+    cfg, ctx, _ = worker
+    plan, args = case
+    assert verify.try_gather(**args) is not None
+    assert verify.try_gather(**args) is not None
+    assert ctx._hcu_mla_verify_scope.calls == 2
+    other = NS(**{k: v for k, v in vars(ctx).items() if not k.startswith("_")})
+    monkeypatch.setattr(verify, "_capture_context", lambda _: other)
+    assert verify.try_gather(**args) is not None
+    assert other._hcu_mla_verify_scope.calls == 1
+    assert other._hcu_mla_verify_scope is not ctx._hcu_mla_verify_scope
+    cfg.model_config.enforce_eager = True
+    verify.qualify_verify_gather(cfg, plan.device)
+    assert not verify._PLANS
+    assert verify.try_gather(**args) is None
+
+
+@pytest.mark.parametrize("field", [
+    "process", "owner", "metadata", "draft", "mixed", "tokens", "ubatch",
+    "descriptor", "mode", "destroyed", "warmup",
+])
+def test_foreign_or_non_target_graph_skips_before_dispatch(worker, case, field, monkeypatch):
+    cfg, ctx, swa = worker
+    plan, args = case
+    if field == "process":
+        monkeypatch.setattr(verify, "os", NS(getpid=lambda: -1))
+    elif field == "owner":
+        ctx.no_compile_layers = {}
+    elif field == "metadata":
+        ctx.attn_metadata = [{}]
+    elif field == "draft":
+        swa.num_decodes = 12
+    elif field == "mixed":
+        swa.num_prefill_tokens = 5
+    elif field == "tokens":
+        swa.num_decode_tokens = 48
+    elif field == "ubatch":
+        ctx.ubatch_slices = [object()]
+    elif field == "descriptor":
+        ctx.batch_descriptor = object()
+    elif field == "mode":
+        ctx.cudagraph_runtime_mode.name = "PIECEWISE"
+    elif field == "destroyed":
+        cfg.compilation_config = None
+        assert not verify._PLANS
+    elif field == "warmup":
+        monkeypatch.setattr(verify, "_capture_context", lambda _: None)
+    assert verify.try_gather(**args) is None
+    plan.op.assert_not_called()

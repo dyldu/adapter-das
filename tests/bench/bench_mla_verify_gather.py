@@ -82,7 +82,7 @@ def main():
     assert qualify_native_plan(device)
     plan = mla_verify_gather_lightop.prepare_verify_gather(device)
     if plan is None:
-        raise RuntimeError('requires gfx938, native FlashMLA and LightOp dual dedup')
+        raise RuntimeError('requires gfx938, native FlashMLA and LightOp dual gather')
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     print('rows pattern fp8_us bf16_us time_delta relative_L2')
