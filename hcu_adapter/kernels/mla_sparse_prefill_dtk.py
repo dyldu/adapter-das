@@ -30,6 +30,8 @@ _MIN_RETRY_TILE_ROWS = 128
 _ZERO_COPY_ENV = 'HCU_MLA_PREFILL_ZERO_COPY'
 _ZERO_COPY_ROOT: ContextVar[torch.Tensor | None] = ContextVar(
     'hcu_mla_prefill_zero_copy_root', default=None)
+_DSV4_ROWS = (2304, 4096)
+_DSV4_DIRECT = ContextVar('hcu_dsv4_direct_mla', default=False)
 
 
 def can_swap_prefill_output(output: torch.Tensor) -> bool:
@@ -45,12 +47,20 @@ def can_swap_prefill_output(output: torch.Tensor) -> bool:
 
 
 @contextmanager
-def zero_copy_output_scope(root: torch.Tensor):
+def zero_copy_output_scope(root: torch.Tensor, *, dsv4_direct: bool = False):
     """Carry the exact PCP-owned output through the native prefill slices."""
+    # Validate before Core takes temporary slices. In inference mode even
+    # a same-sized alias can have _base=None; set_ would leave it stale.
+    if dsv4_direct and (root is None or not can_swap_prefill_output(root)
+                        or root.shape[0] not in _DSV4_ROWS or not _has_private_storage(root)):
+        root = None
+        dsv4_direct = False
     token = _ZERO_COPY_ROOT.set(root)
+    direct = _DSV4_DIRECT.set(dsv4_direct)
     try:
         yield
     finally:
+        _DSV4_DIRECT.reset(direct)
         _ZERO_COPY_ROOT.reset(token)
 
 
@@ -83,7 +93,11 @@ def _can_fuse_prefill_mask(q, dense, lengths, provider):
     vendor = sys.modules.get('flash_mla.flash_mla_interface')
     return (vendor is not None
             and provider is getattr(vendor, 'flash_mla_sparse_fwd', None)
-            and q.shape[1] == 64 and dense.shape[-1] in (128, 640)
+            and q.shape[1] == 64
+            # C128A at the first 32k chunk adds 256 compressed selectors
+            # to the 128-token window. Only opt-in V4 supports this width.
+            and (dense.shape[-1] in (128, 640)
+                 or (dense.shape[-1] == 384 and _DSV4_DIRECT.get()))
             and dense.is_contiguous() and lengths.is_contiguous()
             and torch.cuda.get_device_properties(q.device).gcnArchName.split(':', 1)[0] == 'gfx938'
             and torch.cuda.current_device() == q.device.index
@@ -91,7 +105,7 @@ def _can_fuse_prefill_mask(q, dense, lengths, provider):
 
 
 def _verified_output_provider(provider, q):
-    # Only this DTK build has been qualified for transferring the sparse
+    # Only qualified DTK builds can transfer ownership of the sparse
     # output. Other implementations may recycle a private scratch tensor.
     vendor = sys.modules.get('flash_mla.flash_mla_interface')
     package = sys.modules.get('flash_mla')
@@ -102,7 +116,9 @@ def _verified_output_provider(provider, q):
         from flash_mla import version
     except ImportError:
         return False
-    return (getattr(version, 'git_hash', None) == '07ceff1'
+    build = getattr(version, 'git_hash', None)
+    allowed = build == '07ceff1' or (_DSV4_DIRECT.get() and build == '369f851')
+    return (allowed
             and getattr(version, 'dtk', None) == '2610'
             and torch.cuda.get_device_properties(q.device).gcnArchName.split(':', 1)[0] == 'gfx938')
 
@@ -193,11 +209,15 @@ def try_prefill(q, kv, indices, topk_length, scale, head_dim, nope_head_dim,
     columns = None
     sink = None if attn_sink is None else attn_sink[:q.shape[1]].contiguous()
     tile_rows = _prefill_tile_rows(q)
-    # PCP8 owns the complete 256 MiB output at the full prefill extent.
-    # A whole native result can replace that storage. On allocation failure
-    # the loop below retries the two original 128 MiB tiles before shrinking.
+    # Try one owned output first. On OOM retry at the original 2048-row
+    # tile size, including the 256-row remainder for a 2304-row tail.
     root = _ZERO_COPY_ROOT.get()
-    if (tile_rows == 2048 and q.shape == (4096, 64, 512)
+    # Larger cards normally start with one full tile. Apply the same
+    # selector and ownership gates to direct V4 output on every device.
+    if _DSV4_DIRECT.get():
+        tile_rows = min(tile_rows, 2048)
+    full_rows = _DSV4_ROWS if _DSV4_DIRECT.get() else (4096,)
+    if (tile_rows == 2048 and q.shape[0] in full_rows and q.shape[1:] == (64, 512)
             and root is not None and root.shape == output.shape
             and root.device == output.device and root.stride() == output.stride()
             and root.data_ptr() == output.data_ptr()
@@ -223,7 +243,8 @@ def try_prefill(q, kv, indices, topk_length, scale, head_dim, nope_head_dim,
         except torch.OutOfMemoryError:
             if end - start <= _MIN_RETRY_TILE_ROWS:
                 raise
-            tile_rows = max(_MIN_RETRY_TILE_ROWS, (end - start) // 2)
+            tile_rows = (2048 if end - start == 2304 and _DSV4_DIRECT.get()
+                         else max(_MIN_RETRY_TILE_ROWS, (end - start) // 2))
         else:
             start = end
     return True
