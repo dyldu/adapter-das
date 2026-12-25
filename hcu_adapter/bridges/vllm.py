@@ -153,7 +153,10 @@ def detect_hcu(torch_module: object | None = None) -> HcuDetection:
         accelerator = torch_module.cuda  # type: ignore[union-attr]
         if not accelerator.is_available():
             return HcuDetection(False, None, "no HIP accelerator is available")
-        properties = accelerator.get_device_properties(0)
+        from hcu_adapter.bridges.vllm_first_device import select_first_device
+
+        device = select_first_device(accelerator)
+        properties = accelerator.get_device_properties(device if device is not None else 0)
         architecture = str(properties.gcnArchName).strip().split(":", 1)[0]
     except Exception as exc:
         return HcuDetection(
