@@ -1,13 +1,8 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""First property query for single-node PCP8 producers with rank == local_rank.
+"""Choose the worker's logical device before the first HIP property query."""
 
-On HIP the first torch device property query may allocate queues. vLLM
-0.33 names spawned workers during multiprocessing preparation, before
-platform detection. Select the assigned logical device at this point.
-Never change visibility, process names, vLLM or multiprocessing functions.
-"""
 from __future__ import annotations
 
 import os
@@ -15,45 +10,70 @@ import re
 from collections.abc import Mapping
 
 
-def worker_index(name: str, env: Mapping[str, str]) -> int | None:
-    # The existing HY4 EP-HT deployment uses one local 8-rank producer.
-    # The child may not yet have a vLLM config during platform detection.
-    if (env.get("_HCU_ADAPTER_ACTIVE_HOST") != "vllm"
-            or env.get("VLLM_WORKER_MULTIPROC_METHOD") != "spawn"
-            or env.get("HCU_HY4_FLASH_EXPERIMENTAL_PCP") != "1"
-            or env.get("HCU_HY4_FLASH_EXPERIMENTAL_PCP_EP_HT") != "1"
-            or env.get("HCU_HY4_FLASH_EXPERIMENTAL_PD") != "1"
-            or env.get("HCU_HY4_FLASH_PCP_MQA_G4", "1") != "1"
-            or env.get("HIP_VISIBLE_DEVICES") != "0,1,2,3,4,5,6,7"
-            or env.get("ROCR_VISIBLE_DEVICES")
-            or env.get("CUDA_VISIBLE_DEVICES") not in (None, "", env["HIP_VISIBLE_DEVICES"])):
+def _ordinal(value: object) -> int | None:
+    if type(value) is int:
+        return value if value >= 0 else None
+    if isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]*", value):
+        return int(value)
+    return None
+
+
+def worker_index(process, env: Mapping[str, str]) -> int | None:
+    # Once available, the executor's assignment takes precedence over inherited
+    # launcher variables. In particular DP can offset the local ordinal.
+    args = getattr(process, "_kwargs", None)
+    if isinstance(args, dict) and "vllm_config" in args and "local_rank" in args:
+        parallel = getattr(args["vllm_config"], "parallel_config", None)
+        local = _ordinal(args["local_rank"])
+        # A physical assignment requires the platform mapper, which isn't
+        # installed during discovery. Leave this case to GPUWorker.init_device.
+        if local is None or getattr(parallel, "assigned_physical_gpu_ids", None) is not None:
+            return None
+        return _ordinal(parallel.get_local_gpu_index(local))
+
+    # During spawn imports Python has restored the vLLM worker name but may
+    # not have unpickled the executor kwargs yet. The suffix is a global rank.
+    match = re.fullmatch(r"VllmWorker-([0-9]+)", process.name)
+    if match is None:
         return None
-    match = re.fullmatch(r"VllmWorker-([0-7])", name)
-    if not match:
+    rank = _ordinal(match[1])
+    if rank is None or ("RANK" in env and _ordinal(env["RANK"]) != rank):
         return None
-    rank = match[1]
-    if (env.get("LOCAL_RANK", rank) != rank or env.get("RANK", rank) != rank
-            or env.get("WORLD_SIZE", "8") != "8"
-            or env.get("LOCAL_WORLD_SIZE", "8") != "8"):
+    world = _ordinal(env.get("WORLD_SIZE"))
+    if "WORLD_SIZE" in env and (world is None or rank >= world):
         return None
-    return int(rank)
+    size = _ordinal(env.get("LOCAL_WORLD_SIZE"))
+    if "LOCAL_WORLD_SIZE" in env and (not size or (world and size > world)):
+        return None
+    # vLLM's mp executor assigns consecutive ranks within each node.
+    if size:
+        local = rank % size
+        if "LOCAL_RANK" in env and _ordinal(env["LOCAL_RANK"]) != local:
+            return None
+        return local
+    if "LOCAL_RANK" in env:
+        local = _ordinal(env["LOCAL_RANK"])
+        if local is None or local > rank:
+            return None
+        # An inherited launcher rank must not redirect every child to one GPU.
+        if local != rank and "RANK" not in env:
+            return None
+        return local
+    return rank
 
 
 def select_first_device(accelerator) -> int | None:
-    """Bind once, before lazy init. Respect already-initialized runtimes."""
+    """Bind a visible ordinal only. HIP already handles visibility and ordering."""
     from multiprocessing import current_process
 
-    if os.environ.get("HCU_HY4_FLASH_EXPERIMENTAL_PCP_EP_HT") != "1":
-        return None
-    device = worker_index(current_process().name, os.environ)
-    if device is None:
-        return None
     try:
-        if accelerator.is_initialized() or accelerator.device_count() != 8:
+        device = worker_index(current_process(), os.environ)
+        if device is None or accelerator.is_initialized():
+            return None
+        if device >= accelerator.device_count():
             return None
         accelerator.set_device(device)
-    except (AttributeError, RuntimeError, ValueError):
-        # Device selection is an optimization. Keep existing detection
-        # behavior when the runtime cannot bind during early startup.
+    except (AttributeError, IndexError, RuntimeError, TypeError, ValueError):
+        # Discovery must keep working when no reliable early binding exists.
         return None
     return device
