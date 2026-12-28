@@ -208,6 +208,7 @@
   "tests/test_prefill_top512_dispatch.py",
   "tests/test_tra173_compressor_prefill_cpu.py",
   "tests/test_vllm_expert_gather_bridge.py",
+  "tests/test_vllm_first_device.py",
   "tests/test_vllm_ihc_bridge.py",
   "tests/test_wide_fallback_device.py",
   "tests/test_wide_prefill_topk_cpu.py",
