@@ -312,15 +312,64 @@ def test_cached_nope_backend_rechecks_current_config_before_native_init(monkeypa
         return impl(num_heads=8, head_size=size, kv_cache_dtype=dtype)
 
     build(512)
-    with pytest.raises(ValueError, match='D512'):
+    with pytest.raises(ValueError, match='D512.*fp8_ds_mla.*layer'):
         build(512, 'auto')
     for attr, value in (('index_n_heads', 16), ('index_kpool_compress', False)):
         with monkeypatch.context() as patch:
             patch.setattr(cfg.model_config.hf_text_config, attr, value)
             with pytest.raises(ValueError, match='D512'):
                 build(512)
-    cfg.speculative_config = ns(enable_adaptive_verification=False)
-    with pytest.raises(ValueError, match='D512'):
+    cfg.speculative_config = ns(method='mtp', num_speculative_tokens=3, enable_adaptive_verification=False)
+    with pytest.raises(ValueError, match='gfx936.*without MTP'):
         build(512)
     build(576)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("role,pcp,dp", [("kv_producer", 8, 1), ("kv_consumer", 1, 8)])
+def test_glm5next_gfx938_pd(monkeypatch, role, pcp, dp):
+    from hcu_adapter.bridges import vllm as bridge
+    from hcu_adapter.infra import hcu_env
+    from vllm import config
+    from vllm.models.hy_v4.nvidia.flashmla_sparse import (
+        HYV4FlashMLASparseImpl as Native,
+    )
+
+    monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    ns = SimpleNamespace
+    text = ns(model_type="glm5_next_text", kv_lora_rank=512, qk_rope_head_dim=0,
+              index_kpool=4, n_routed_experts=288)
+    pc = ns(tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=dp,
+            prefill_context_parallel_size=pcp, decode_context_parallel_size=1,
+            enable_expert_parallel=True, all2all_backend="deepep_low_latency")
+    transfer = ns(kv_role=role, kv_connector="MooncakeConnector")
+    if role == "kv_producer":
+        transfer.kv_connector_module_path = "hcu_vllm_das.glm_pcp"
+    cfg = ns(model_config=ns(hf_text_config=text, dtype=torch.bfloat16, enforce_eager=pcp == 8,
+                             quantization="hcu_glm5next_pd_channel_fp8"),
+             parallel_config=pc, kernel_config=ns(moe_backend="deep_gemm"),
+             cache_config=ns(cache_dtype="fp8_ds_mla"), attention_config=ns(hisparse_config=None),
+             speculative_config=ns(method="mtp", num_speculative_tokens=3),
+             kv_transfer_config=transfer)
+    assert kernel._glm5next_packed_nope(cfg, "gfx938")
+    for obj, key, value in [(cfg.model_config, "quantization", "compressed-tensors"),
+                            (pc, "data_parallel_size", 4), (text, "kv_lora_rank", 448),
+                            (cfg.cache_config, "cache_dtype", "auto"),
+                            (cfg.kv_transfer_config, "kv_connector", "other")]:
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, key, value)
+            assert not kernel._glm5next_packed_nope(cfg, "gfx938")
+
+    monkeypatch.setattr(config, "get_current_vllm_config", lambda: cfg)
+    monkeypatch.setattr(bridge, "detect_hcu", lambda: ns(architecture="gfx938"))
+    monkeypatch.setattr(Native, "__init__", lambda self, *a, **kw: None)
+    vendor = ns(flash_mla_sparse_fwd=vendor_sparse, flash_mla_with_kvcache=lambda **kw: None,
+                get_mla_metadata=lambda: None)
+    impl = kernel.build_backend(vendor).get_impl_cls()
+    impl(head_size=512, kv_cache_dtype="fp8_ds_mla")
+    with pytest.raises(ValueError, match="D512.*fp8_ds_mla.*layer") as error:
+        impl(head_size=512, kv_cache_dtype="auto")
+    assert "without MTP" not in str(error.value)
+    pc.data_parallel_size = 4
+    with pytest.raises(ValueError, match="gfx938.*P/D"):
+        impl(head_size=512, kv_cache_dtype="fp8_ds_mla")

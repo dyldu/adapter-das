@@ -1,0 +1,225 @@
+--- a/src/routers/http/pd_router.rs
++++ b/src/routers/http/pd_router.rs
+@@ -11,7 +11,7 @@
+ use memchr::memmem;
+ use reqwest::Client;
+ use serde::Serialize;
+-use serde_json::{json, Value};
++use serde_json::Value;
+ use tokio_stream::wrappers::UnboundedReceiverStream;
+ use tracing::{debug, error, warn};
+ 
+@@ -413,118 +413,38 @@
+         response
+     }
+ 
+-    async fn handle_decode_error_response(
+-        &self,
+-        res: reqwest::Response,
+-        context: &PDRequestContext<'_>,
+-        prefill: Arc<dyn Worker>,
+-        decode: Arc<dyn Worker>,
+-    ) -> Response {
++    async fn handle_decode_error_response(&self, res: reqwest::Response) -> Response {
+         let status = res.status();
+-
+-        if context.is_stream {
+-            // Handle streaming error response
+-            let response_headers = header_utils::preserve_response_headers(res.headers());
+-            let error_payload = match res.bytes().await {
+-                Ok(error_body) => {
+-                    if let Ok(error_json) = serde_json::from_slice::<Value>(&error_body) {
+-                        json!({ "message": error_json, "status": status.as_u16() })
+-                    } else {
+-                        json!({ "message": String::from_utf8_lossy(&error_body).to_string(), "status": status.as_u16() })
+-                    }
+-                }
+-                Err(e) => {
+-                    json!({ "message": format!("Decode server error: {}", e), "status": status.as_u16() })
+-                }
+-            };
+-
+-            let sse_data = format!(
+-                "data: {{'error': {}}}",
+-                serde_json::to_string(&error_payload).unwrap_or_default()
+-            );
+-            let error_stream = tokio_stream::once(Ok(axum::body::Bytes::from(sse_data)));
+-
+-            let decode_url = decode.url().to_string();
+-            self.create_streaming_response(
+-                error_stream,
++        match res.bytes().await {
++            Ok(error_body) => Self::decode_error_response(status, &error_body),
++            Err(error) => error::create_error(
+                 status,
+-                None,
+-                context.return_logprob,
+-                Some(decode_url),
+-                Some(response_headers),
+-                prefill,
+-                decode,
+-            )
+-        } else {
+-            // Handle non-streaming error response
+-            match res.bytes().await {
+-                Ok(error_body) => {
+-                    // Try to parse error message from body, fallback to status-based error
+-                    let error_message = if let Ok(error_json) =
+-                        serde_json::from_slice::<Value>(&error_body)
+-                    {
+-                        if let Some(msg) = error_json
+-                            .get("error")
+-                            .and_then(|e| e.get("message"))
+-                            .and_then(|m| m.as_str())
+-                        {
+-                            msg.to_string()
+-                        } else if let Some(msg) = error_json.get("message").and_then(|m| m.as_str())
+-                        {
+-                            msg.to_string()
+-                        } else {
+-                            String::from_utf8_lossy(&error_body).to_string()
+-                        }
+-                    } else {
+-                        String::from_utf8_lossy(&error_body).to_string()
+-                    };
+-
+-                    let status_code = StatusCode::from_u16(status.as_u16())
+-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+-                    match status_code {
+-                        StatusCode::BAD_REQUEST => {
+-                            error::bad_request("decode_bad_request", error_message)
+-                        }
+-                        StatusCode::NOT_FOUND => {
+-                            error::not_found("decode_not_found", error_message)
+-                        }
+-                        StatusCode::INTERNAL_SERVER_ERROR => {
+-                            error::internal_error("decode_internal_error", error_message)
+-                        }
+-                        StatusCode::SERVICE_UNAVAILABLE => {
+-                            error::service_unavailable("decode_unavailable", error_message)
+-                        }
+-                        StatusCode::BAD_GATEWAY => {
+-                            error::bad_gateway("decode_bad_gateway", error_message)
+-                        }
+-                        _ => error::internal_error("decode_error", error_message),
+-                    }
+-                }
+-                Err(e) => {
+-                    let error_message = format!("Decode server error: {}", e);
+-                    let status_code = StatusCode::from_u16(status.as_u16())
+-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+-                    match status_code {
+-                        StatusCode::BAD_REQUEST => {
+-                            error::bad_request("decode_read_failed", error_message)
+-                        }
+-                        StatusCode::NOT_FOUND => {
+-                            error::not_found("decode_read_failed", error_message)
+-                        }
+-                        StatusCode::INTERNAL_SERVER_ERROR => {
+-                            error::internal_error("decode_read_failed", error_message)
+-                        }
+-                        StatusCode::SERVICE_UNAVAILABLE => {
+-                            error::service_unavailable("decode_read_failed", error_message)
+-                        }
+-                        StatusCode::BAD_GATEWAY => {
+-                            error::bad_gateway("decode_read_failed", error_message)
+-                        }
+-                        _ => error::internal_error("decode_read_failed", error_message),
+-                    }
+-                }
+-            }
+-        }
++                "decode_read_failed",
++                format!("Decode server error: {}", error),
++            ),
++        }
++    }
++
++    fn decode_error_response(status: StatusCode, error_body: &[u8]) -> Response {
++        let error_message = serde_json::from_slice::<Value>(error_body)
++            .ok()
++            .and_then(|body| {
++                body.get("error")
++                    .and_then(|error| error.get("message"))
++                    .and_then(Value::as_str)
++                    .or_else(|| body.get("message").and_then(Value::as_str))
++                    .map(str::to_owned)
++            })
++            .unwrap_or_else(|| String::from_utf8_lossy(error_body).into_owned());
++        let error_code = match status {
++            StatusCode::BAD_REQUEST => "decode_bad_request",
++            StatusCode::NOT_FOUND => "decode_not_found",
++            StatusCode::INTERNAL_SERVER_ERROR => "decode_internal_error",
++            StatusCode::SERVICE_UNAVAILABLE => "decode_unavailable",
++            StatusCode::BAD_GATEWAY => "decode_bad_gateway",
++            _ => "decode_error",
++        };
++        error::create_error(status, error_code, error_message)
+     }
+ 
+     // Internal method that performs the actual dual dispatch (without retry logic)
+@@ -593,9 +513,7 @@
+                         status
+                     );
+ 
+-                    return self
+-                        .handle_decode_error_response(res, &context, prefill, decode)
+-                        .await;
++                    return self.handle_decode_error_response(res).await;
+                 }
+ 
+                 // Process prefill response
+@@ -1381,6 +1299,53 @@
+ mod tests {
+     use super::*;
+     use crate::core::{BasicWorkerBuilder, WorkerType};
++    use serde_json::json;
++
++    #[tokio::test]
++    async fn test_decode_error_response_json_and_status() {
++        let message = "中文 'quoted' \"double\"\nline".repeat(128);
++        for status in [
++            StatusCode::BAD_REQUEST,
++            StatusCode::NOT_FOUND,
++            StatusCode::PAYLOAD_TOO_LARGE,
++            StatusCode::UNPROCESSABLE_ENTITY,
++            StatusCode::INTERNAL_SERVER_ERROR,
++            StatusCode::BAD_GATEWAY,
++            StatusCode::SERVICE_UNAVAILABLE,
++        ] {
++            for upstream in [
++                json!({"error": {"message": message}}),
++                json!({"message": message}),
++                json!({"error": {"message": null}, "message": message}),
++            ] {
++                let response = PDRouter::decode_error_response(
++                    status,
++                    &serde_json::to_vec(&upstream).unwrap(),
++                );
++                assert_eq!(response.status(), status);
++                assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
++                let encoded = axum::body::to_bytes(response.into_body(), 65536)
++                    .await
++                    .unwrap();
++                let body: Value = serde_json::from_slice(&encoded).unwrap();
++                assert_eq!(body["error"]["message"], message);
++                assert!(body["error"]["type"].is_string());
++                assert!(body["error"]["code"].is_string());
++            }
++        }
++    }
++
++    #[tokio::test]
++    async fn test_decode_error_response_plain_text() {
++        let upstream = b"upstream error: \xff malformed JSON";
++        let response = PDRouter::decode_error_response(StatusCode::BAD_REQUEST, upstream);
++        assert_eq!(response.headers()["X-SMG-Error-Code"], "decode_bad_request");
++        let encoded = axum::body::to_bytes(response.into_body(), 65536)
++            .await
++            .unwrap();
++        let body: Value = serde_json::from_slice(&encoded).unwrap();
++        assert_eq!(body["error"]["message"], String::from_utf8_lossy(upstream).as_ref());
++    }
+ 
+     fn create_test_pd_router() -> PDRouter {
+         let worker_registry = Arc::new(WorkerRegistry::new());

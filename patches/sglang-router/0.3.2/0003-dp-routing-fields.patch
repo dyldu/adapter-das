@@ -1,0 +1,85 @@
+--- a/src/protocols/chat.rs
++++ b/src/protocols/chat.rs
+@@ -224,6 +224,12 @@
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub thinking: Option<Value>,
+ 
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub routed_dp_rank: Option<i32>,
++
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub disagg_prefill_dp_rank: Option<i32>,
++
+     /// An object specifying the format that the model must output
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub response_format: Option<ResponseFormat>,
+--- /dev/null
++++ b/tests/dp_routing_preservation.rs
+@@ -0,0 +1,67 @@
++use serde_json::{json, Value};
++use smg::protocols::chat::ChatCompletionRequest;
++
++fn forwarded(input: Value) -> Value {
++    let request: ChatCompletionRequest = serde_json::from_value(input).unwrap();
++    serde_json::to_value(request).unwrap()
++}
++
++#[test]
++fn explicit_dp_ranks_survive_serialization() {
++    let output = forwarded(json!({"model":"fixture","messages":[{"role":"user","content":"hi"}],
++        "routed_dp_rank":3,"disagg_prefill_dp_rank":2}));
++    assert_eq!(output["routed_dp_rank"], 3);
++    assert_eq!(output["disagg_prefill_dp_rank"], 2);
++}
++
++#[test]
++fn zero_dp_ranks_are_not_omitted() {
++    let output = forwarded(json!({"model":"fixture","messages":[{"role":"user","content":"hi"}],
++        "routed_dp_rank":0,"disagg_prefill_dp_rank":0}));
++    assert_eq!(output["routed_dp_rank"], 0);
++    assert_eq!(output["disagg_prefill_dp_rank"], 0);
++}
++
++#[test]
++fn absent_and_null_dp_ranks_are_not_added() {
++    for fields in [json!({}), json!({"routed_dp_rank":null,"disagg_prefill_dp_rank":null})] {
++        let mut input = json!({"model":"fixture","messages":[{"role":"user","content":"hi"}]});
++        input.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
++        let output = forwarded(input);
++        assert!(output.get("routed_dp_rank").is_none());
++        assert!(output.get("disagg_prefill_dp_rank").is_none());
++    }
++}
++
++#[test]
++fn independently_optional_dp_ranks_are_preserved() {
++    for field in ["routed_dp_rank", "disagg_prefill_dp_rank"] {
++        let mut input = json!({"model":"fixture","messages":[{"role":"user","content":"hi"}]});
++        input[field] = json!(1);
++        let output = forwarded(input);
++        assert_eq!(output[field], 1);
++        let other = if field == "routed_dp_rank" { "disagg_prefill_dp_rank" } else { "routed_dp_rank" };
++        assert!(output.get(other).is_none());
++    }
++}
++
++#[test]
++fn malformed_dp_rank_types_are_rejected() {
++    for field in ["routed_dp_rank", "disagg_prefill_dp_rank"] {
++        for value in [json!("0"), json!(0.5), json!(false), json!({}), json!([])] {
++            let mut input = json!({"model":"fixture","messages":[{"role":"user","content":"hi"}]});
++            input[field] = value;
++            assert!(serde_json::from_value::<ChatCompletionRequest>(input).is_err());
++        }
++    }
++}
++
++#[test]
++fn unrelated_top_level_fields_remain_untrusted() {
++    let output = forwarded(json!({"model":"fixture","messages":[{"role":"user","content":"hi"}],
++        "routed_dp_rank":0,"bootstrap_host":"untrusted","bootstrap_room":42,"unknown_field":true}));
++    assert_eq!(output["routed_dp_rank"], 0);
++    assert!(output.get("bootstrap_host").is_none());
++    assert!(output.get("bootstrap_room").is_none());
++    assert!(output.get("unknown_field").is_none());
++}

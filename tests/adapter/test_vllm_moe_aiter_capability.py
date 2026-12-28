@@ -129,6 +129,7 @@ def test_cache_is_process_and_configuration_specific(monkeypatch, change):
     ("gfx938", 4, 128, 4096, 1536, 129),
     ("gfx938", 4, 256, 3072, 1024, 257),
     ("gfx936", 2, 128, 2048, 768, 128),
+    ("gfx938", 2, 128, 2048, 768, 129),
     ("gfx936", 8, 256, 3072, 1536, 256),
 ])
 def test_ep_vendor_problem_tracks_local_shards_and_mask_sentinel(
@@ -152,6 +153,7 @@ def test_ep_vendor_problem_tracks_local_shards_and_mask_sentinel(
 
 @pytest.mark.parametrize("architecture,ep_size,experts,hidden,width,vendor_size", [
     ("gfx936", 2, 128, 2048, 768, 128),
+    ("gfx938", 2, 128, 2048, 768, 129),
     ("gfx936", 8, 256, 3072, 1536, 256),
     ("gfx938", 4, 128, 4096, 1536, 129),
     ("gfx938", 4, 256, 3072, 1024, 257),

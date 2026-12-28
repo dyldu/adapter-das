@@ -288,7 +288,7 @@ def _verify_auto_contract_supported(p, torch):
 
 def _verify_hip_contract_supported(p, torch):
     heads, value_heads = p["q"].shape[-2], p["v"].shape[-2]
-    if (heads, value_heads) not in ((8, 24), (16, 48)):
+    if (heads, value_heads) not in ((8, 24), (16, 48), (16, 32)):
         return False
     if not _verify_packed_contract_supported(p, torch, heads=heads, value_heads=value_heads):
         return False

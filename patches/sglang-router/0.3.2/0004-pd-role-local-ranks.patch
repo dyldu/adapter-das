@@ -1,0 +1,81 @@
+--- a/src/routers/http/pd_router.rs
++++ b/src/routers/http/pd_router.rs
+@@ -447,11 +447,20 @@
+         error::create_error(status, error_code, error_message)
+     }
+ 
++    fn replace_routed_dp_rank(request: &mut Value, rank: Option<Value>) -> Option<Value> {
++        let object = request.as_object_mut()?;
++        let previous = object.remove("routed_dp_rank");
++        if let Some(rank) = rank {
++            object.insert("routed_dp_rank".to_string(), rank);
++        }
++        previous
++    }
++
+     // Internal method that performs the actual dual dispatch (without retry logic)
+     async fn execute_dual_dispatch_internal(
+         &self,
+         headers: Option<&HeaderMap>,
+-        json_request: Value,
++        mut json_request: Value,
+         context: PDRequestContext<'_>,
+         prefill: Arc<dyn Worker>,
+         decode: Arc<dyn Worker>,
+@@ -468,6 +477,12 @@
+         inject_trace_context_http(&mut headers_with_trace);
+         let headers = Some(&headers_with_trace);
+ 
++        let prefill_rank = json_request
++            .get("disagg_prefill_dp_rank")
++            .filter(|rank| !rank.is_null())
++            .cloned();
++        let decode_rank = Self::replace_routed_dp_rank(&mut json_request, prefill_rank);
++
+         // Build both requests
+         let prefill_request = self.build_post_with_headers(
+             &self.client,
+@@ -477,6 +492,7 @@
+             headers,
+             false,
+         );
++        Self::replace_routed_dp_rank(&mut json_request, decode_rank);
+         let decode_request = self.build_post_with_headers(
+             &self.client,
+             decode.url(),
+@@ -1297,6 +1313,35 @@
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn test_pd_body_ranks_are_role_local() {
++        for input in [
++            serde_json::json!({"routed_dp_rank": 3, "disagg_prefill_dp_rank": 0}),
++            serde_json::json!({"routed_dp_rank": 0, "disagg_prefill_dp_rank": 2}),
++            serde_json::json!({"routed_dp_rank": 0}),
++            serde_json::json!({"disagg_prefill_dp_rank": 0}),
++            serde_json::json!({}),
++            serde_json::json!({"routed_dp_rank": 2, "disagg_prefill_dp_rank": null}),
++        ] {
++            let mut request = input.clone();
++            let prefill_rank = request
++                .get("disagg_prefill_dp_rank")
++                .filter(|rank| !rank.is_null())
++                .cloned();
++            let decode_rank = super::PDRouter::replace_routed_dp_rank(
++                &mut request,
++                prefill_rank.clone(),
++            );
++            assert_eq!(request.get("routed_dp_rank"), prefill_rank.as_ref());
++            assert_eq!(
++                request.get("disagg_prefill_dp_rank"),
++                input.get("disagg_prefill_dp_rank")
++            );
++            super::PDRouter::replace_routed_dp_rank(&mut request, decode_rank);
++            assert_eq!(request, input);
++        }
++    }
++
+     use super::*;
+     use crate::core::{BasicWorkerBuilder, WorkerType};
+     use serde_json::json;

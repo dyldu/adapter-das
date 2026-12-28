@@ -22,6 +22,8 @@ def consumer(monkeypatch):
     parallel = types.ModuleType('sglang.srt.distributed.parallel_state')
     parallel.get_tp_group = lambda: types.SimpleNamespace(world_size=2, device_group='group', rank_in_group=0)
     parallel.in_the_same_node_as = lambda *a, **k: True
+    all_reduce_utils = types.ModuleType('sglang.srt.distributed.device_communicators.custom_all_reduce_utils')
+    all_reduce_utils.is_one_nvlink_clique = lambda *a, **k: True
     distributed = types.ModuleType('sglang.srt.distributed')
     distributed.tensor_model_parallel_all_gather = lambda x, dim: calls.append(('gather', x, dim)) or ('native', x)
     for name in ('sglang', 'sglang.srt'):
@@ -29,12 +31,16 @@ def consumer(monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setitem(sys.modules, distributed.__name__, distributed)
     monkeypatch.setitem(sys.modules, parallel.__name__, parallel)
+    monkeypatch.setitem(sys.modules, all_reduce_utils.__name__, all_reduce_utils)
     def create_state(**kwargs):
         calls.append(('unsupported-probe', kwargs))
         raise RuntimeError('unsupported symmetric memory')
     torch = types.SimpleNamespace(bfloat16='bf16', cuda=types.SimpleNamespace(is_available=lambda: False))
+    # a CUDA platform without gfx95 multicast: the constructor keeps probing
+    # the symmetric-memory state, which create_state above refuses
     namespace = dict(torch=torch, logger=types.SimpleNamespace(warning=lambda *a: None),
                      get_parallel=lambda: types.SimpleNamespace(nnodes=1), create_state=create_state,
+                     get_platform=lambda: types.SimpleNamespace(is_cuda=True), is_gfx95_supported=lambda: False,
                      _NUMEL_PER_THREAD=8)
     exec(compile('from __future__ import annotations\n'+ast.get_source_segment(source, node), str(path), 'exec'), namespace)
     x = types.SimpleNamespace(dtype='bf16', dim=lambda: 2, shape=(4, 16))

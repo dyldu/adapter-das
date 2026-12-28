@@ -73,14 +73,17 @@ if HAS_TRITON:
 
     # A contiguous table's row stride is its width. Neither its value nor
     # divisibility (including the special case 1) should select a new binary.
+    # Keep Q/KV/Out strides as runtime int64 (never constexpr) so transposed
+    # absorbed MLA views with q.stride(1) == num_tokens * D reuse one binary
+    # across variable prefill lengths while keeping 16-element alignment.
     @triton.jit(
-        do_not_specialize=["limit", "si", "sj", "sl"],
-        do_not_specialize_on_alignment=["limit", "si", "sj", "sl", "Table", "Lengths"],
+        do_not_specialize=["pool_size", "limit", "si", "sj", "sl"],
+        do_not_specialize_on_alignment=["pool_size", "limit", "si", "sj", "sl", "Table", "Lengths"],
     )
     def _dsa_sparse_mqa_kernel(
-        Q, KV, Table, Lengths, Descale, PartAcc, PartLSE, PartMax, scale, v_scale, pool_size,
+        Q, KV, Table, Lengths, Descale, PartAcc, PartLSE, PartMax, scale, v_scale, pool_size: tl.int64,
         limit: tl.int64, si: tl.int64, sj: tl.int64, sl: tl.int64,
-        sq: tl.constexpr, sh: tl.constexpr, sp: tl.constexpr, st: tl.constexpr,
+        sq: tl.int64, sh: tl.int64, sp: tl.int64, st: tl.int64,
         H: tl.constexpr, D: tl.constexpr, PAGE: tl.constexpr,
         BLOCK_H: tl.constexpr, BLOCK_N: tl.constexpr, KV_SPLITS: tl.constexpr,
     ):
@@ -160,7 +163,7 @@ if HAS_TRITON:
     def _dsa_sparse_mqa_merge_kernel(
         PartAcc, PartLSE, PartMax, Lengths, Sink, Out, LSE, MaxLogits, log_scale: tl.constexpr,
         limit: tl.int64, sl: tl.int64,
-        so: tl.constexpr, soh: tl.constexpr, H: tl.constexpr,
+        so: tl.int64, soh: tl.int64, H: tl.constexpr,
         BLOCK_H: tl.constexpr, BLOCK_N: tl.constexpr, KV_SPLITS: tl.constexpr,
     ):
         t = tl.program_id(0).to(tl.int64)

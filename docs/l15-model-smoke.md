@@ -151,6 +151,13 @@ L1.6 每次启动子任务前删除旧报告，逐项核对报告类型、家族
 `request_replay.cache_hit_proven=false` 明确表示请求重放本身不能证明实际缓存命中。
 后续需要独立缓存计数或受控 cache-on/off 证据。
 
+并列豁免（2026-12-25）：BF16 logprob 已量化（实测步长 0.0625），生成位置可能
+出现两个候选 logprob **完全相等**；此时 greedy argmax 的决胜顺序随批组成与缓存
+状态变化，实测 Qwen3-0.6B 在固定探针提示词上仍有 margin 0.0 的位置。因此三波请求
+与缓存探针都取 `top_logprobs_num=5`：某位置 token 不同但两次运行中两个候选的
+logprob 完全相等时判为合法并列，其余位置仍要求 token 严格相同；缺少 top-k 证据
+时按严格相等处理。`greedy_tokens_equal` 如实记录是否存在并列差异。
+
 `tools.l15_upgrade_check` 在严格组件矩阵之后调用 L1.6 runner，要求汇总报告绑定
 本次审查的 SGLang candidate commit；缺失或其他 commit 的报告均不能使升级就绪。
 
@@ -158,10 +165,13 @@ L1.6 每次启动子任务前删除旧报告，逐项核对报告类型、家族
 ### 实际缓存命中探针
 
 初次 Dense 实测中，三批带 `logprob_start_len=0` 的请求均报告 `cached_tokens=0`。
-因此新增独立探针：保留原请求，改为仅取输出 logprob（`logprob_start_len=-1`），
-连续预热和重放。Dense/MoE/MLA dummy，以及已登记的 Qwen2/Qwen3/Llama/
-DeepSeek V2/V3 checkpoint smoke 要求两个重放请求各自的 `cached_tokens` 为正整数，
-并且 greedy token 相同；结果写入 `cache_probe`。recurrent 模型及 accuracy profile
-暂不启用该探针，单列适用范围，不能记作缓存命中通过。
+因此新增独立探针：保留采样配置，改为仅取输出 logprob（`logprob_start_len=-1`），
+连续预热和重放。checkpoint smoke 使用带明确答案的固定提示词，避免 BF16 下开放式
+提示词的近并列候选翻转干扰 cache 正确性检查；原三波请求保持不变。Dense/MoE/MLA
+dummy，以及已登记的 Qwen2/Qwen3/Llama/DeepSeek V2/V3 checkpoint smoke 要求两个
+重放请求各自的 `cached_tokens` 为正整数，并且 greedy token 完全相同（完全并列
+位置按上面的并列豁免处理）；结果写入
+`cache_probe`。recurrent 模型及 accuracy profile 暂不启用该探针，单列适用范围，
+不能记作缓存命中通过。
 
 新增探针尚需独立 HCU 实测，不能由此前 `d744a43` 的启动/重放结果转授。

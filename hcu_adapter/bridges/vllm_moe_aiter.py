@@ -163,6 +163,14 @@ class HcuUnquantizedAiterCompatibility:
         self.architecture = architecture
 
     def requires_expert_mask(self, num_experts, hidden_size, intermediate_size, topk, parallel):
+        if self.architecture == "gfx938" and parallel.ep_size == 2:
+            return (
+                parallel.use_ep and 0 <= parallel.ep_rank < 2
+                and (num_experts, hidden_size, intermediate_size, topk) == (128, 2048, 768, 8)
+                and parallel.tp_size == parallel.dp_size == parallel.pcp_size == parallel.sp_size == 1
+                and not parallel.enable_eplb
+                and parallel.all2all_backend == "allgather_reducescatter"
+            )
         if self.architecture == "gfx936":
             return (
                 parallel.use_ep
@@ -194,7 +202,7 @@ class HcuUnquantizedAiterCompatibility:
 
     def supports_pre_processed_weights_for_config(self, moe):
         parallel = moe.moe_parallel_config
-        if self.architecture == "gfx936" and parallel.use_ep:
+        if parallel.use_ep and (self.architecture == "gfx936" or parallel.ep_size == 2):
             from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
             if (moe.moe_backend != "aiter" or moe.in_dtype != torch.bfloat16

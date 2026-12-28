@@ -236,7 +236,8 @@ def test_padding_policy_preserves_non_hcu_platform(monkeypatch, architecture):
         (8, 512, 2560, 640, 10),
     ],
 )
-def test_bw1000_ep_contract(monkeypatch, ep4_method, size, experts, hidden, width, topk):
+@pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
+def test_bf16_ep_contract(arch, monkeypatch, ep4_method, size, experts, hidden, width, topk):
     parallel = replace(
         FusedMoEParallelConfig.make_no_parallel(), use_ep=True, ep_size=size,
         ep_rank=size - 1, all2all_backend="allgather_reducescatter",
@@ -246,17 +247,19 @@ def test_bw1000_ep_contract(monkeypatch, ep4_method, size, experts, hidden, widt
         hidden_dim=hidden, intermediate_size=width, experts_per_token=topk,
         moe_parallel_config=parallel,
     )
-    provider = HcuUnquantizedAiterCompatibility("gfx936")
+    provider = HcuUnquantizedAiterCompatibility(arch)
     calls = []
     def record_layout(*args):
         calls.append(args)
         return True, None
 
     monkeypatch.setattr(bridge, "_raw_layout_support", record_layout)
+    if arch == "gfx938" and (size, experts, hidden, width, topk) != (2, 128, 2048, 768, 8):
+        assert not provider.supports_config(moe)[0]
+        return
     assert provider.supports_config(moe) == (True, None)
     assert calls[0][3:7] == (experts // size, hidden, width, topk)
     assert calls[0][-1] == experts + 1
-    assert not HcuUnquantizedAiterCompatibility("gfx938").supports_config(moe)[0]
     for change in (dict(in_dtype=torch.float16), dict(moe_backend="auto"),
                    dict(activation=MoEActivation.GELU), dict(experts_per_token=8 if topk == 10 else 10),
                    dict(num_local_experts=1)):

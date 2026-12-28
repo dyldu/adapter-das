@@ -11,7 +11,7 @@ w8a8 (fp8 or int8) bf16-activation MoE layer, this bridge first tries the
 DTK aiter ``aiter_moe`` kernel:
 
   * blockwise quant (``block_shape=[128,128]``) -> ASM solution, keyed by
-    the tuned_fmoe_asm_w8a8_group.csv rows;
+    the tuned_fmoe_asm_w8a8_group.csv rows or the gfx938 Qwen4 schedule;
   * channelwise quant (``block_shape=None``) -> moe_c solution, keyed by
     the moe_c_configs JSONs.
 
@@ -38,6 +38,8 @@ from __future__ import annotations
 
 import logging
 import os
+from functools import lru_cache
+from importlib import metadata
 
 import torch
 
@@ -79,6 +81,60 @@ def _activation_str(activation) -> str:
     if "situ" in s:
         return "situ"
     return "silu"
+
+
+# SOL_IDs are specific to the tested DTK wheel and gfx938.
+_QWEN4_ASM = (
+    (24, 10007, 20000, 16),
+    (48, 10005, 20000, 16),
+    (320, 10002, 20000, 16),
+    (768, 11009, 21000, 32),
+    (1536, 11010, 21000, 32),
+    (3072, 12003, 22000, 64),
+    (float("inf"), 12005, 22000, 64),
+)
+
+
+@lru_cache(maxsize=1)
+def _qwen4_asm_build():
+    try:
+        return metadata.version("aiter") == "0.1.7+dtk2604.torch2110.2610212257.g57929e"
+    except metadata.PackageNotFoundError:
+        return False
+
+
+def _qwen4_asm_config(x, w1, w2, s1, s2, block_shape, runner, quant_type):
+    if (
+        x.shape[0] <= 0 or not x.is_cuda
+        or w1.shape != (256, 1024, 2048) or w2.shape != (256, 2048, 512)
+        or w1.dtype != torch.float8_e4m3fn or w2.dtype != w1.dtype
+        or tuple(block_shape or ()) != (128, 128)
+        or s1 is None or s2 is None
+        or s1.shape != (256, 8, 16) or s2.shape != (256, 16, 4)
+        or s1.dtype != torch.float32 or s2.dtype != torch.float32
+        or any(t.device != x.device or not t.is_contiguous() for t in (x, w1, w2, s1, s2))
+        or str(getattr(runner, "activation", "silu")).split(".")[-1].lower() not in ("silu", "0")
+        or any(getattr(runner, field, None) is not None
+               for field in ("gemm1_alpha", "gemm1_beta", "swiglu_limit", "gemm1_clamp_limit"))
+        or not getattr(runner, "is_gated", True)
+        or getattr(runner, "apply_router_weight_on_input", False)
+        or getattr(runner, "silu_mul_keep_fp32", False)
+        or getattr(runner, "num_experts", None) not in (None, 256)
+        or getattr(runner, "num_local_experts", None) not in (None, 256)
+        or not _qwen4_asm_build()
+        or getattr(torch.cuda.get_device_properties(x.device), "gcnArchName", "").split(":")[0] != "gfx938"
+    ):
+        return None
+
+    from aiter.moe import AiterMoeConfig
+
+    for limit, first, second, rows in _QWEN4_ASM:
+        if x.shape[0] <= limit:
+            return AiterMoeConfig(
+                quant_type=quant_type, solution_type="asm",
+                config={"SOL_ID1": first, "SOL_ID2": second, "BLOCK_SIZE_M": rows},
+                need_shuffle=False, need_shuffle_scale=False,
+            )
 
 
 def _is_shuffled(w: torch.Tensor) -> bool:
@@ -232,6 +288,17 @@ def try_aiter_fused_moe(
     # bridge's validated ASM/moe_c contract; all other solutions stay on
     # the original SGLang path, including in explicit aiter mode.
     solution = getattr(cfg, "solution_type", None)
+    if (
+        (not status or solution in (None, "triton"))
+        and use_fp8_w8a8 and not use_int8_w8a8
+        and (E, N1, N2, K, top_k, block_size) == (256, 1024, 2048, 2048, 8, 128)
+    ):
+        fallback = _qwen4_asm_config(
+            hidden_states, w1, w2, w1_scale, w2_scale, block_shape,
+            moe_runner_config, quant_type,
+        )
+        if fallback is not None:
+            status, cfg, solution = True, fallback, fallback.solution_type
     if not status or solution not in ("asm", "moe_c"):
         _require_raw()
         key = (E, N1, N2, K, top_k, block_size)

@@ -158,9 +158,10 @@ def select_topk_candidates(logits, starts, ends, k, *, valid_lengths=None):
     return indices
 
 
-@triton.jit
-def _indexpool_top511_output(X, Indices, Lengths, Out,
-                            WIDTH: tl.constexpr, XROW: tl.constexpr):
+# Prefill advances by a different number of KV pages at each step. Neither
+# the validity bound nor the row stride changes this fixed 512-lane sort.
+@triton.jit(do_not_specialize=['WIDTH', 'XROW'])
+def _indexpool_top511_output(X, Indices, Lengths, Out, WIDTH, XROW):
     row = tl.program_id(0).to(tl.int64)
     lane = tl.arange(0, 512)
     idx = tl.load(Indices + row * 512 + lane)

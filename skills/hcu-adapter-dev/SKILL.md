@@ -46,6 +46,10 @@ staging 和显式异步 HIP 方向，选择性唤醒必须保留尚未恢复的�
 路由到 triton / vendor / torch 三档实现，并对全部出口 API 做统一质量验证**。
 "adapter 测试全绿 ⇒ 官方 sglang 无大问题" 是本仓库的验收标准。
 
+## SGLang 1.0.0 / 1.0.1 的 Qwen3 工具调用边界
+
+`bridges/sglang_qwen3_parsers.py` 仅替换 1.0.0 与 1.0.1 原生的 `qwen3` 和 `qwen3-thinking` 注册项。非流式回答若在 `</think>` 后跳过空白即开始调用，思考里的工具示例留在推理字段。缺少结束标记、参数内的字面结束标记和流式路径沿用宿主规则。升级时用 `tests/adapter/test_sglang_qwen3_parsers.py` 核对 [上游修复](https://github.com/sgl-project/sglang/pull/60716) 和自定义注册的优先级。
+
 ## SGLang 1.0.0 的 Qwen4 解析器
 
 `--reasoning-parser auto --tool-call-parser auto` 由 `bridges/sglang_qwen4_parsers.py` 按模型配置或官方 Jinja 模板识别。调度进程和 HTTP worker 各自注册检测器，OpenAI Chat 请求保留推理和工具边界。不要按权重目录名匹配。升级宿主时用 `tests/adapter/test_sglang_qwen4_parsers.py` 核对原生注册、导入顺序和流式解析。

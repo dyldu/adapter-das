@@ -283,7 +283,7 @@ Channel FP8 需要配套 plugin 显式传入 `quant_group_size=0`。上述组合
 
 官方 v0.5.22 `baa9befa381511cd4d56f83980951e5a45fffc6d`，adapter 基线 `8bed438`，组合 plugin 基线 `fa592b5`；增量实现来自 DAS PR #586 `35719b4` 与 compact/local-INT8/MM patch。plugin 实现与配置见 `sglang-plugin-das` 仓的 `docs/hcu-sglang-development.md`、`docs/configuration.md`；逐文件来源与原始测量保存在任务交付证据中。
 
-adapter 负责 `mapped_host_view=dtk`、`qsa_scatter=triton`、HIP QSA prep 的官方 eager fallback、gfx936 QSA prefill LDS 护栏，以及 `qsa_mqa=boltops`。MQA 仅对 gfx936/BF16/4×128 query heads 使用 vendor，缺库或超出几何时保留 Torch 有效基线；vendor 执行错误直接传播。`HCU_DISABLE_OPS=qsa_mqa` 回退 Torch。catalog 条目保留 candidate，不将单一模型结果外推为 production。
+adapter 负责 `mapped_host_view=dtk`、`qsa_scatter=triton`、HIP QSA prep 的官方 eager fallback、gfx936 QSA prefill LDS 护栏，以及 `qsa_mqa=boltops`。MQA 仅在 gfx936 或 gfx938 上对 BF16、每卡 4×128 query heads 使用 vendor，分片后本地 query 头数不为 4、缺库或其他形状不匹配时，Prefill 和 Decode 均沿用 Torch 实现；vendor 执行错误直接传播。`HCU_DISABLE_OPS=qsa_mqa` 回退 Torch。catalog 条目保留 candidate，不将单一模型结果外推为 production。
 
 算子验收包含 mapped-host INT8/BF16/FP8 变 ID Graph、QSA reserved-slot/变索引 scatter、fresh/chunk prefill 数学，以及 MQA ragged、零长度重新激活、分页 decode 变输入 Graph 与快关。测试位于 `tests/kernels/test_mapped_host_hip.py`、`test_qsa_scatter_triton.py`、`test_qsa_prefill.py` 和 `tests/vendor/test_qsa_mqa.py`。
 

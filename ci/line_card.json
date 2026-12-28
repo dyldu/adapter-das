@@ -3,23 +3,23 @@
   "kind": "development",
   "targets": {
     "sglang": {
-      "version": "1.0.0",
-      "upstream_ref": "v1.0.0",
-      "upstream_sha": "168f85b3a1d85935da845cef2dd7fdd777329db1"
+      "version": "1.0.1",
+      "upstream_ref": "v1.0.1",
+      "upstream_sha": "48602b700b00aab999a28a1925c8012bec4c604a"
     },
     "vllm": {
       "version": "0.32.0"
     }
   },
   "base_image": "10.16.1.152:5000/hcu/base_env/sglang:0.5.22-ubuntu22.04-dtk2610-py3.12-20261207-2218",
-  "environment": "main tracks latest sglang release tag (v1.0.0) and current vLLM baseline (v0.32.0)",
+  "environment": "main tracks latest sglang release tag (v1.0.1) and current vLLM baseline (v0.32.0)",
   "validation": {
     "L0": "pass",
-    "L1": "pass",
-    "L1.5": "pass",
+    "L1": "not-run",
+    "L1.5": "not-run",
     "L1.6": "not-run",
     "coverage": "not-run",
     "L2": "not-run"
   },
-  "validated_at": "2026-12-09"
+  "validated_at": "2026-12-25"
 }

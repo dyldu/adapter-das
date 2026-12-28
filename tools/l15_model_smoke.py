@@ -92,12 +92,64 @@ def validate_generation(document, vocab_size, expected_count=8):
             raise ValueError("generation has missing/non-finite token logprobs")
 
 
+def cache_probe_request(request, family):
+    """Use stable continuations for real-checkpoint cache correctness checks."""
+    if family != "checkpoint":
+        return request
+    request = dict(request)
+    # Open-ended next-token preferences can be near-tied in BF16. Keep the
+    # exact greedy-token assertion focused on cache reuse, not model taste.
+    request["prompt"] = ["The capital of France is Paris", "2 + 2 = 4"]
+    return request
+
+
+# Tie tolerance (2026-12-25): BF16 logprobs are quantized (observed steps of
+# 0.0625), so a generated position can hold two candidates with EXACTLY equal
+# logprob. Greedy argmax then keeps whichever the reduction happens to order
+# first, and that order moves with batch composition and cache state -- a real
+# Qwen3-0.6B run on this card showed margin 0.0 at several positions, including
+# the pinned cache-probe prompts. A token difference is therefore a cache or
+# replay defect only when the two tokens are NOT tied; an exact tie in BOTH
+# runs stays legal. Every other position still requires identical tokens.
+TIE_TOP_LOGPROBS = 5
+
+
+def tokens_differ_only_by_tie(original, replay):
+    """True when every differing token is an exact logprob tie in both runs."""
+    left = original["output_ids"]
+    right = replay["output_ids"]
+    if left == right:
+        return True
+    if len(left) != len(right):
+        return False
+    tops_left = original.get("meta_info", {}).get("output_top_logprobs")
+    tops_right = replay.get("meta_info", {}).get("output_top_logprobs")
+    if not tops_left or not tops_right:
+        return False
+    if len(tops_left) != len(left) or len(tops_right) != len(right):
+        return False
+    for index, (token_left, token_right) in enumerate(zip(left, right)):
+        if token_left == token_right:
+            continue
+        scores_left = {entry[1]: entry[0] for entry in tops_left[index]}
+        scores_right = {entry[1]: entry[0] for entry in tops_right[index]}
+        if token_left not in scores_left or token_right not in scores_left:
+            return False
+        if token_left not in scores_right or token_right not in scores_right:
+            return False
+        if len({scores_left[token_left], scores_left[token_right],
+                scores_right[token_left], scores_right[token_right]}) != 1:
+            return False
+    return True
+
+
 def probe_cache_reuse(engine, request, vocab_size):
     """Request only output logprobs so prompt logprobs do not force recompute."""
     import copy
 
     request = copy.deepcopy(request)
     request["logprob_start_len"] = -1
+    request["top_logprobs_num"] = TIE_TOP_LOGPROBS
     warm = engine.generate(**request)
     replay = engine.generate(**request)
     validate_generation(warm, vocab_size)
@@ -105,7 +157,7 @@ def probe_cache_reuse(engine, request, vocab_size):
     counts = [item.get("meta_info", {}).get("cached_tokens") for item in replay]
     if any(type(count) is not int or count <= 0 for count in counts):
         raise ValueError("cache probe did not observe cached tokens for every replay request")
-    if any(a["output_ids"] != b["output_ids"] for a, b in zip(warm, replay)):
+    if any(not tokens_differ_only_by_tie(a, b) for a, b in zip(warm, replay)):
         raise ValueError("cache replay changed greedy tokens")
     return {"passed": True, "cached_tokens": counts, "cache_hit_proven": True}
 
@@ -115,17 +167,22 @@ def validate_request_replay(generations):
 
     Logprob differences are recorded, not used as a substitute for independent
     model accuracy. Scheduler/cache-dependent arithmetic may change rounding.
+    A token difference is legal only as an exact logprob tie in both runs; see
+    tokens_differ_only_by_tie.
     """
     if len(generations) != 3:
         raise ValueError("request replay requires original, changed, replay batches")
     maximum = 0.0
+    equal = True
     for original, replay in zip(generations[0], generations[2]):
         if original["output_ids"] != replay["output_ids"]:
-            raise ValueError("replayed request tokens changed after intervening inputs")
+            if not tokens_differ_only_by_tie(original, replay):
+                raise ValueError("replayed request tokens changed after intervening inputs")
+            equal = False
         before = original["meta_info"]["output_token_logprobs"]
         after = replay["meta_info"]["output_token_logprobs"]
         maximum = max(maximum, *(abs(a[0] - b[0]) for a, b in zip(before, after)))
-    return {"passed": True, "greedy_tokens_equal": True,
+    return {"passed": True, "greedy_tokens_equal": equal,
             "max_logprob_difference": maximum,
             "cache_hit_proven": False}
 
@@ -270,6 +327,10 @@ def worker(args):
                 generation_args["input_ids"] = [
                     [1, 7 + input_wave, 12, 9], [1, 18, 17 + input_wave, 6, 5],
                 ]
+            if accuracy_cases is None:
+                # Tie tolerance needs the runner-up candidates in every wave
+                # (see tokens_differ_only_by_tie); dummy families included.
+                generation_args["top_logprobs_num"] = TIE_TOP_LOGPROBS
             result = engine.generate(**generation_args)
             validate_generation(result, vocab_size)
             generations.append(result)
@@ -279,7 +340,8 @@ def worker(args):
             args.family == "checkpoint" and text_configuration(config).get("model_type") in
             ("qwen3", "qwen2", "llama", "deepseek_v2", "deepseek_v3"))
         if accuracy_cases is None and cache_family:
-            cache_probe = probe_cache_reuse(engine, generation_args, vocab_size)
+            cache_probe = probe_cache_reuse(
+                engine, cache_probe_request(generation_args, args.family), vocab_size)
         info = engine.get_server_info()
         validate_mode(info, args.mode)
         validate_lm_head_option(info, fp32_head)

@@ -27,6 +27,7 @@
 | 跑一个模型 | docs/cookbook.md（找配方）→ docs/models.md（看先例与坑）→ cookbook.md §4 平台约束 |
 | **新容器/新镜像首次部署** | docs/bootstrap.md（依赖重打+tvm-ffi 预热+自检，照做 ≤10min） |
 | 构建 wheel / 排查构建与依赖解析 | docs/build.md（双 dist 一次构建、打戳与互锁、`--no-stamp`、安装组合与常见问题） |
+| SGLang独立Rust Router构建补丁 | docs/sglang-router-patches.md（固定0.3.2源码、显式构建补丁、验证与回退；不随adapter wheel自动生效） |
 | 非分页 FA2/FA3 接口与回退 | docs/dense-flashattention.md → skills/…/references/test-suite.md |
 | 排查精度问题 | skills/…/references/precision-triage.md → references/kill-switches.md |
 | 改 CI / 加门禁 | docs/ci.md → docs/test-route-governance.md（目标态：精度→功能→性能→路由→退役）→ ci/l0_gate.py |

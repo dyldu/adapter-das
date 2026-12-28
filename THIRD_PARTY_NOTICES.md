@@ -6,6 +6,14 @@
 
 ## 1. 外部开源项目
 
+### SGLang Router（Apache-2.0，构建补丁）
+
+- 来源：SGLang Router官方Python sdist `sglang_router-0.3.2.tar.gz`，许可声明见该包pyproject.toml。
+- 原始包SHA256：`bdbea1d54cce879fb83d2885d01ee3c006f242d0adbbac806f2fb2b91a5fe73d`。
+- 本地路径：`patches/sglang-router/0.3.2/`；只携带Rust差异补丁及来源清单，不引入完整源码/依赖缓存/二进制。
+- 修改范围：多模态与thinking字段保真、DP路由字段与角色隔离、PD错误JSON/状态及快速返回、构造器/测试；版本基线和逐文件前后SHA见manifest.json。
+  这是显式独立构建材料，不是运行时改写上游Python；说明见`docs/sglang-router-patches.md`。
+
 ### flash-linear-attention（MIT）
 
 - 项目：flash-linear-attention（fla-org），Copyright (c) 2023-2025, Songlin Yang, Yu Zhang

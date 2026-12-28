@@ -92,6 +92,19 @@ import、特性探测 hasattr 恒真、dlpack/numpy 标量、JIT hipcc nvcc-isms
 支持达成，性能不设门槛。stub 每次真实触发记录为**缺口清单**条目
 （符号+调用点+频次）——这张表就是 triton 排期与向 DTK 提 vendor 需求的输入。
 
+### 0.6 SGLang diffusion 平台解析优先级
+
+多模态 diffusion 平台采用单一解析顺序，优先级固定为：
+
+1. `SGLANG_DIFFUSION_PLATFORM_OVERRIDE`。显式设置时直接选择指定平台，定位为调试和故障隔离的逃生门。
+2. adapter-das 的标准 `sglang.multimodal_gen.platforms` entry point。未设置 override 时，由 adapter 自动发现 HCU 平台并提供 HCU 设备语义。
+3. SGLang 官方 automatic probe。adapter 未命中时由官方探测提供兜底平台。
+
+Override 只改变当前进程的显式选择，不改变 adapter entry point 的唯一注册来源。
+plugin 侧维持模型 hook 与能力接线，平台解析沿上述顺序交给统一入口处理。
+平台相关变更需要记录有效 override、adapter entry point 结果、官方 probe 结果和最终
+`current_platform`。
+
 ## 1. 分工与授权边界
 
 | 层 | 仓库 | 允许 | 禁止 |
@@ -582,7 +595,7 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
 - **workflow 的上游版本**：sglang 侧 `pr-hcu-test.yml` 与 `hcu-nightly-test.yml` 现在把
   `SGLANG_REF` 写死在 `release/v0.5.22`；改成读线卡之前，新 sglang 线上的 PR 与夜间
   workflow 仍按 0.5.22 的上游树跑，不能当作对该线的验证。L1.5 的 binding manifest 已按
-  版本备好：`tests/manifests/l15_v0522.json`、`l15_v0523.json`、`l15_v100.json`。vLLM 侧
+  版本备好：`tests/manifests/l15_v0522.json`、`l15_v0523.json`、`l15_v100.json`、`l15_v101.json`。vLLM 侧
   独立走 `vllm-validation.yml`，与 sglang 线互不干扰。
 - **过渡例外**：`release/sglang_v0.5.22` 继续与 main 一起维护，不补线卡。
 - **出包**：`kind == "release"` 的发版线上，`packaging/build.sh` 从 `ci/line_card.json`

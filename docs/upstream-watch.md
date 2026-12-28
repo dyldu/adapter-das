@@ -116,7 +116,7 @@ checkpoint 的 eager/graph 冒烟。任何阶段失败停止；每次删除旧�
 （`tests/manifests/l15_v<版本>.json`，两文件 sha256 取自 tag 的 git blob，
 `git cat-file blob <tag>:python/pyproject.toml | sha256sum`），再用
 `--upstream-manifest` 指定；组件门与模型冒烟两个 GPU 阶段都按该清单绑定。
-`l15_v0523.json`（v0.5.23）与 `l15_v100.json`（v1.0.0）已登记。
+`l15_v0523.json`（v0.5.23）、`l15_v100.json`（v1.0.0）与 `l15_v101.json`（v1.0.1）已登记。
 静态漂移经审查且适配修复后，可用 `--reviewed-drift <已审查的对账JSON>`
 显式接受该份差异；工具核对 baseline、candidate 和完整 changes 精确一致，
 拒绝旧版本或其他变更的报告，并在 verdict 记录接受来源。该选项仍强制执行

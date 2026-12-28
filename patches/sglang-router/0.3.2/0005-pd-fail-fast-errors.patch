@@ -1,0 +1,151 @@
+--- a/src/routers/http/pd_router.rs
++++ b/src/routers/http/pd_router.rs
+@@ -426,6 +426,10 @@
+     }
+ 
+     fn decode_error_response(status: StatusCode, error_body: &[u8]) -> Response {
++        Self::worker_error_response(status, error_body, "decode")
++    }
++
++    fn worker_error_response(status: StatusCode, error_body: &[u8], worker: &str) -> Response {
+         let error_message = serde_json::from_slice::<Value>(error_body)
+             .ok()
+             .and_then(|body| {
+@@ -437,14 +441,14 @@
+             })
+             .unwrap_or_else(|| String::from_utf8_lossy(error_body).into_owned());
+         let error_code = match status {
+-            StatusCode::BAD_REQUEST => "decode_bad_request",
+-            StatusCode::NOT_FOUND => "decode_not_found",
+-            StatusCode::INTERNAL_SERVER_ERROR => "decode_internal_error",
+-            StatusCode::SERVICE_UNAVAILABLE => "decode_unavailable",
+-            StatusCode::BAD_GATEWAY => "decode_bad_gateway",
+-            _ => "decode_error",
+-        };
+-        error::create_error(status, error_code, error_message)
++            StatusCode::BAD_REQUEST => "bad_request",
++            StatusCode::NOT_FOUND => "not_found",
++            StatusCode::INTERNAL_SERVER_ERROR => "internal_error",
++            StatusCode::SERVICE_UNAVAILABLE => "unavailable",
++            StatusCode::BAD_GATEWAY => "bad_gateway",
++            _ => "error",
++        };
++        error::create_error(status, format!("{worker}_{error_code}"), error_message)
+     }
+ 
+     fn replace_routed_dp_rank(request: &mut Value, rank: Option<Value>) -> Option<Value> {
+@@ -502,16 +506,40 @@
+             false,
+         );
+ 
+-        // Send both requests concurrently and wait for both
+-        // Note: Using borrowed references avoids heap allocation
+         events::RequestPDSentEvent {
+             prefill_url: prefill.url(),
+             decode_url: decode.url(),
+         }
+         .emit();
+ 
+-        let (prefill_result, decode_result) =
+-            tokio::join!(prefill_request.send(), decode_request.send());
++        let prefill_future = prefill_request.send();
++        let decode_future = decode_request.send();
++        tokio::pin!(prefill_future, decode_future);
++        let (prefill_result, decode_result) = tokio::select! {
++            prefill_result = &mut prefill_future => {
++                if !prefill_result.as_ref().is_ok_and(|response| response.status().is_success()) {
++                    return match self
++                        .process_prefill_response(prefill_result, prefill.url(), false)
++                        .await
++                    {
++                        Err(response) => response,
++                        Ok(_) => error::internal_error("prefill_status_mismatch", "Unexpected prefill success"),
++                    };
++                }
++                (prefill_result, decode_future.await)
++            }
++            decode_result = &mut decode_future => {
++                match decode_result {
++                    Ok(response) if !response.status().is_success() => {
++                        return self.handle_decode_error_response(response).await;
++                    }
++                    Err(error) => {
++                        return error::bad_gateway("decode_server_error", format!("Decode server error: {}", error));
++                    }
++                    Ok(response) => (prefill_future.await, Ok(response)),
++                }
++            }
++        };
+ 
+         events::RequestReceivedEvent {}.emit();
+ 
+@@ -905,42 +933,12 @@
+ 
+         // Check if prefill succeeded
+         if !prefill_status.is_success() {
+-            // Get error body from prefill
+-            let error_msg = prefill_response
+-                .text()
+-                .await
+-                .unwrap_or_else(|_| "Unknown prefill error".to_string());
+-
+-            error!(
+-                "Prefill server returned error status prefill_url={} status={} body={}",
+-                prefill_url, prefill_status, error_msg
+-            );
+-
+-            // Map prefill_status to appropriate error function
+-            let error_response = match prefill_status {
+-                StatusCode::BAD_REQUEST => error::bad_request(
+-                    "prefill_bad_request",
+-                    format!("Prefill server error ({}): {}", prefill_status, error_msg),
+-                ),
+-                StatusCode::NOT_FOUND => error::not_found(
+-                    "prefill_not_found",
+-                    format!("Prefill server error ({}): {}", prefill_status, error_msg),
+-                ),
+-                StatusCode::INTERNAL_SERVER_ERROR => error::internal_error(
+-                    "prefill_internal_error",
+-                    format!("Prefill server error ({}): {}", prefill_status, error_msg),
+-                ),
+-                StatusCode::SERVICE_UNAVAILABLE => error::service_unavailable(
+-                    "prefill_unavailable",
+-                    format!("Prefill server error ({}): {}", prefill_status, error_msg),
+-                ),
+-                StatusCode::BAD_GATEWAY => error::bad_gateway(
+-                    "prefill_bad_gateway",
+-                    format!("Prefill server error ({}): {}", prefill_status, error_msg),
+-                ),
+-                _ => error::internal_error(
+-                    "prefill_error",
+-                    format!("Prefill server error ({}): {}", prefill_status, error_msg),
++            let error_response = match prefill_response.bytes().await {
++                Ok(error_body) => Self::worker_error_response(prefill_status, &error_body, "prefill"),
++                Err(error) => error::create_error(
++                    prefill_status,
++                    "prefill_read_failed",
++                    format!("Prefill server error: {error}"),
+                 ),
+             };
+             return Err(error_response);
+@@ -1313,6 +1311,20 @@
+ 
+ #[cfg(test)]
+ mod tests {
++    #[tokio::test]
++    async fn test_prefill_error_response_json_and_status() {
++        let message = "中文 'quoted' \"double\"\nline";
++        for status in [400, 404, 413, 422, 500, 502, 503] {
++            let status = axum::http::StatusCode::from_u16(status).unwrap();
++            let body = serde_json::to_vec(&serde_json::json!({"error": {"message": message}})).unwrap();
++            let response = super::PDRouter::worker_error_response(status, &body, "prefill");
++            assert_eq!(response.status(), status);
++            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
++            let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
++            assert_eq!(payload["error"]["message"], message);
++        }
++    }
++
+     #[test]
+     fn test_pd_body_ranks_are_role_local() {
+         for input in [

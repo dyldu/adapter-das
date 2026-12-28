@@ -26,7 +26,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 MANIFESTS = ROOT / "tests" / "manifests"
 BINDING_FILES = ("python/pyproject.toml", "python/sglang/version.py")
-# sha256 of the tag's blobs: v0.5.22 = baa9befa, v0.5.23 = 297e54fd, v1.0.0 = 168f85b3.
+# sha256 of the tag's blobs: v0.5.22 = baa9befa, v0.5.23 = 297e54fd,
+# v1.0.0 = 168f85b3, v1.0.1 = 48602b70.
 RELEASES = {
     "l15_v0522.json": (
         "6bf7a1f03c235ed0404d91067987995e6f1e06ea8182c206853a7f4cdb830f3c",
@@ -38,6 +39,10 @@ RELEASES = {
     ),
     "l15_v100.json": (
         "ac359f25ee40fa2548e2937c32b7029197fbc7abf25e631bc0a36a11bc94becb",
+        "b10f7d9ea276972352b1e9de0eb0bbb47d8ebe64c29469e15ea016a12019bb22",
+    ),
+    "l15_v101.json": (
+        "a0593b5a91751736886ee6b7e7f2aa75203789bb67442af17270bfe2cb5bdb94",
         "b10f7d9ea276972352b1e9de0eb0bbb47d8ebe64c29469e15ea016a12019bb22",
     ),
 }

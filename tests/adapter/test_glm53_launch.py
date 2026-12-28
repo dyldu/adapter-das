@@ -64,27 +64,36 @@ def run(path, config, *flags, module="sglang.launch_server"):
     return env
 
 
-@pytest.mark.parametrize(("model", "quant", "family", "graph"), [
-    (MAIN, compressed("int", 8, 4), "glm53-w4a8", "11"),
-    (MAIN, {"quant_method": "slimquant_w4a8_v2"}, "glm53-w4a8", "11"),
-    (MAIN, compressed("float", 8), "glm53-fp8", "10"),
-    (MAIN, {"quant_method": "fp8"}, "glm53-fp8", "10"),
-    (FLASH, compressed("float", 8), "glm53-flash-fp8", "10"),
-    (FLASH, {"quant_method": "fp8"}, "glm53-flash-fp8", "10"),
-    (FLASH, {"quant_method": "w8a8_int8"}, "glm53-flash-int8", "00"),
-    (FLASH, compressed("int", 8), "glm53-flash-int8", "00"),
-    (FLASH, {"quant_method": "slimquant_w4a8_v2"}, "glm53-flash-w4a8", "00"),
+@pytest.mark.parametrize("mode", [None, "prefill", "decode"])
+@pytest.mark.parametrize(("model", "quant", "family"), [
+    (MAIN, compressed("int", 8, 4), "glm53-w4a8"),
+    (MAIN, {"quant_method": "slimquant_w4a8_v2"}, "glm53-w4a8"),
+    (MAIN, compressed("float", 8), "glm53-fp8"),
+    (MAIN, {"quant_method": "fp8"}, "glm53-fp8"),
+    (FLASH, compressed("float", 8), "glm53-flash-fp8"),
+    (FLASH, {"quant_method": "fp8"}, "glm53-flash-fp8"),
+    (FLASH, {"quant_method": "w8a8_int8"}, "glm53-flash-int8"),
+    (FLASH, compressed("int", 8), "glm53-flash-int8"),
+    (FLASH, {"quant_method": "slimquant_w4a8_v2"}, "glm53-flash-w4a8"),
 ])
-def test_family_and_defaults(process, model, quant, family, graph):
+def test_family_and_defaults(process, model, quant, family, mode):
     text = {**model, "quantization_config": quant}
     cfg = {"model_type": "glm5v_next", "text_config": text} if model is FLASH else text
     assert launch.checkpoint_family(cfg) == family
-    env = run(process, cfg, "--encoder-only" if family.endswith("int8") else "--trust-remote-code")
+    flags = ["--encoder-only" if family.endswith("int8") else "--trust-remote-code"]
+    if mode:
+        flags.append(f"--disaggregation-mode={mode}")
+    env = run(process, cfg, *flags)
     assert "SGLANG_PLUGINS" not in env
-    assert env["HIP_GRAPH_ACCUMULATE_DISPATCH"] + env["HIP_GRAPH_USE_CMD_CACHE"] == graph
+    assert env["HIP_GRAPH_ACCUMULATE_DISPATCH"] == "0"
+    if family == "glm53-w4a8" and mode == "prefill":
+        assert "HIP_GRAPH_USE_CMD_CACHE" not in env
+        assert "HIP_KERNEL_EVENT_SYSTENFENCE" not in env
+    else:
+        assert env["HIP_GRAPH_USE_CMD_CACHE"] == ("1" if family == "glm53-w4a8" else "0")
+        assert env["HIP_KERNEL_EVENT_SYSTENFENCE"] == "1"
     assert env.get("HCU_SLIMQUANT") == ("0" if family.endswith("w4a8") else None)
     assert env["GLIBC_TUNABLES"] == "glibc.rtld.optional_static_tls=0x40000"
-    assert env["HIP_KERNEL_EVENT_SYSTENFENCE"] == "1"
     assert env["TOKENIZERS_PARALLELISM"] == "false"
     assert not any(k.startswith(("SGLANG_DSA", "ROCSHMEM", "DEEP_EP")) for k in env)
 
@@ -123,11 +132,13 @@ def test_config_precedence_and_reexec(process):
     file = process / "runtime.json"
     settings = {"OMP_NUM_THREADS": 4, "NCCL_IB_HCA": "ib2", "HCU_SLIMQUANT": 1, "MKL_NUM_THREADS": 2}
     file.write_text(json.dumps({"version": 1, "hosts": {"sglang": {"env": settings}}}))
-    os.environ.update(HCU_CONFIG=str(file), OMP_NUM_THREADS="8", SGLANG_PLUGINS="other, hcu",
+    os.environ.update(HIP_GRAPH_ACCUMULATE_DISPATCH="1",
+                      HCU_CONFIG=str(file), OMP_NUM_THREADS="8", SGLANG_PLUGINS="other, hcu",
                       GLIBC_TUNABLES="custom", SGLANG_USE_AITER_AR="0", IB_DEVICES="ib0")
     env = run(process, {**MAIN, "quantization_config": compressed("int", 4)},
               "--disaggregation-mode=prefill", "--moe-a2a-backend", "deepep", "--ep-size=8",
               "--nnodes=2", "--disaggregation-transfer-backend=fake", "--disaggregation-ib-device=ib0")
+    assert env["HIP_GRAPH_ACCUMULATE_DISPATCH"] == "1"
     assert env["OMP_NUM_THREADS"] == "8" and env["MKL_NUM_THREADS"] == "2"
     assert env["SGLANG_PLUGINS"] == "other, hcu" and env["HCU_SLIMQUANT"] == "1"
     assert env["GLIBC_TUNABLES"] == "custom" and env["ROCSHMEM_ALLOWED_IBV_DEVICES"] == "ib2"

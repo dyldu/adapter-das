@@ -1,0 +1,71 @@
+{
+  "component": "sglang-router",
+  "version": "0.3.2",
+  "source": {
+    "filename": "sglang_router-0.3.2.tar.gz",
+    "root": "sglang_router-0.3.2",
+    "sha256": "bdbea1d54cce879fb83d2885d01ee3c006f242d0adbbac806f2fb2b91a5fe73d"
+  },
+  "patches": [
+    {
+      "file": "0001-multimodal-fields.patch",
+      "sha256": "fd7c5e95da0c12b3afc6b034a191bdc56dc103c2ca3107a4e3c87a648d19620a",
+      "before": {
+        "src/protocols/chat.rs": "8d45db71d3bf74648c91a37309b59684e0395a5236ee21a9be88cfb37eff836d",
+        "src/protocols/common.rs": "a8544274612d0bdf2510ba8a12c692ce1800da5677113371f3f7e402c4946f43",
+        "src/routers/grpc/utils.rs": "f60167f1e0d0379ce2a4fcb1c8576d8880dda0391093b107f1c36a6054606d43",
+        "tests/request_field_preservation.rs": null,
+        "tests/tokenizer/chat_template_integration.rs": "7b906046037094996ada8eac66439cde5fd375780aa3611a4507b8cf238a8115"
+      },
+      "after": {
+        "src/protocols/chat.rs": "40ac2071fc2b9d0c51abe1584f6c993e1f9ca1481b520c8aa4fa65c6f9809349",
+        "src/protocols/common.rs": "d24cda7bfb76b9e41eada5caee1e6adc596f34a4df2eff997f38a6eab5cc8276",
+        "src/routers/grpc/utils.rs": "9951439983c57da139add998897d1854ae3ee1ee5b66353aaa6a46da4485eff6",
+        "tests/request_field_preservation.rs": "e68ea3ddef91f4c2cffdd24ff791040e32f9eb195ccb151f0376e5e9d3227e37",
+        "tests/tokenizer/chat_template_integration.rs": "49f948425449761eef17f22621d7a20701d3cfb32a6457ac4bbffeb488240c12"
+      }
+    },
+    {
+      "file": "0002-pd-error-response.patch",
+      "sha256": "9f46211ba220eaedb62c23cbb42984c204c84dfd469af99e4cbaff4d93bf4c16",
+      "before": {
+        "src/routers/http/pd_router.rs": "420e87009fd198a198f0c3c88ef1084a5d2867b6a57f8e3d4ac9190561d2f7f5"
+      },
+      "after": {
+        "src/routers/http/pd_router.rs": "fdd7aaa292c14c1c4ee0fa04afd1d01da970abd51c01edc70e0fced6a9d50943"
+      }
+    },
+    {
+      "file": "0003-dp-routing-fields.patch",
+      "sha256": "55cfdce6da5ae83fd7a03d0abc1854bc6b7b4670feb24f8cf105ef4ae572df6f",
+      "before": {
+        "src/protocols/chat.rs": "40ac2071fc2b9d0c51abe1584f6c993e1f9ca1481b520c8aa4fa65c6f9809349",
+        "tests/dp_routing_preservation.rs": null
+      },
+      "after": {
+        "src/protocols/chat.rs": "e920e3b204a1ba6f25853373a11b32454ef6e636d8f6bff502ecf588c84c2dac",
+        "tests/dp_routing_preservation.rs": "82f54b3f0ded28f15e3a500b217fa7f996c0398898b78d07ee0f0937cc35f137"
+      }
+    },
+    {
+      "file": "0004-pd-role-local-ranks.patch",
+      "sha256": "62c98f701edfdcb98c5e375ad816911c70af4c3987809d08d76da4c0f9d2f631",
+      "before": {
+        "src/routers/http/pd_router.rs": "fdd7aaa292c14c1c4ee0fa04afd1d01da970abd51c01edc70e0fced6a9d50943"
+      },
+      "after": {
+        "src/routers/http/pd_router.rs": "aab12716c8584f298c6bd9b950b44e1c183a6c449a8531d4b8e2e3838843d9a7"
+      }
+    },
+    {
+      "file": "0005-pd-fail-fast-errors.patch",
+      "sha256": "e2bddfc1467f03e10fd1c205a3f858b8ad35e6eed143faa63c972d0c67ba7acf",
+      "before": {
+        "src/routers/http/pd_router.rs": "aab12716c8584f298c6bd9b950b44e1c183a6c449a8531d4b8e2e3838843d9a7"
+      },
+      "after": {
+        "src/routers/http/pd_router.rs": "bc66c0d528d9b4fddde6e12022d532ad20e15cf240dbbeda2bb0a7947f80853b"
+      }
+    }
+  ]
+}

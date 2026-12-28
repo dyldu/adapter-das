@@ -382,13 +382,17 @@ class FixedSplitTest(unittest.TestCase):
         meta = {"H": 17, "BLOCK_H": 16, "BLOCK_N": 64, "KV_SPLITS": 16}
         self.assertEqual(self.stage.config, (4, 1, dict(meta, D=512, PAGE=64)))
         self.assertEqual(self.merge.config, (4, 1, meta))
-        for kernel, runtime in ((self.stage, {"limit", "si", "sj", "sl"}),
-                                (self.merge, {"limit", "sl"})):
+        for kernel, unspecialized, strides in (
+            (self.stage, {"pool_size", "limit", "si", "sj", "sl"}, {"sq", "sh", "sp", "st"}),
+            (self.merge, {"limit", "sl"}, {"so", "soh"}),
+        ):
             self.assertEqual(kernel.args["limit"], 256)
             self.assertEqual(kernel.args["sl"], 2)
-            self.assertTrue(runtime.issubset(kernel.options["do_not_specialize"]))
-            self.assertTrue(runtime.issubset(kernel.options["do_not_specialize_on_alignment"]))
-            for name in runtime:
+            self.assertTrue(unspecialized.issubset(kernel.options["do_not_specialize"]))
+            self.assertTrue(unspecialized.issubset(kernel.options["do_not_specialize_on_alignment"]))
+            self.assertTrue(strides.isdisjoint(kernel.options["do_not_specialize"]))
+            self.assertTrue(strides.isdisjoint(kernel.options["do_not_specialize_on_alignment"]))
+            for name in unspecialized | strides:
                 self.assertEqual(kernel.fn.__annotations__[name], torch.int64)
         self.assertEqual((self.stage.args["si"], self.stage.args["sj"]), table.stride())
         self.assertEqual(self.stage.args["v_scale"], 0.5)
@@ -407,11 +411,13 @@ class FixedSplitTest(unittest.TestCase):
         table = torch.arange(10, dtype=torch.int32).reshape(5, 2) % 3
         lengths = torch.tensor([[1, 0], [2, 0], [4, 0], [0, 0], [3, 0]])[:, 0]
         ref, stats = self.op._launch(q, kv, table, lengths, 0.1, page=2)
-        out = torch.empty(5, 1, 3, 515, dtype=q.dtype)[..., :512]
+        buf = torch.full((5, 2, 3, 515), -7.0, dtype=q.dtype)
+        out = buf[:, :1, :, :512]
         with mock.patch.object(self.op, "_WORKSPACE_FLOATS", 2 * 16 * 3 * 513):
             self.assertIsNone(self.op._launch(q, kv, table, lengths, 0.1, page=2, out=q))
             got, lse = self.op._launch(q, kv, table, lengths, 0.1, page=2, out=out)
         self.assertIs(got, out)
+        self.assertTrue((buf[:, 1] == -7.0).all())
         self.assertEqual(self.stage.args["PartAcc"].shape[0], 2)
         self.assertEqual(self.stage.grid, (1, 1, 16))
         self.assertTrue(torch.equal(got[:, 0].view(torch.int16), ref.view(torch.int16)))
@@ -442,6 +448,46 @@ class FixedSplitTest(unittest.TestCase):
         mixed = self.op._launch(q, kv, table, None, 0.04, sink=sink)
         for short, wide in zip(narrow, mixed):
             self.assertTrue(torch.equal(short[0].view(torch.uint8), wide[1].view(torch.uint8)))
+
+    @staticmethod
+    def _specialization_key(kernel):
+        no_spec = set(kernel.options.get("do_not_specialize", ()))
+        no_align = set(kernel.options.get("do_not_specialize_on_alignment", ()))
+        ann = kernel.fn.__annotations__
+        constexpr = kernel.tl.constexpr
+        entries = []
+        for name, val in kernel.args.items():
+            if ann.get(name) is constexpr:
+                entries.append((name, "constexpr", val))
+            elif isinstance(val, int) and not isinstance(val, bool):
+                if name in no_spec:
+                    entries.append((name, "i", None))
+                else:
+                    div16 = None if name in no_align else (val % 16 == 0)
+                    entries.append((name, "i", val == 1, div16))
+        return (kernel.config[0], kernel.config[1], tuple(entries))
+
+    def test_transposed_qv_variable_rows_share_specialization_and_bits(self):
+        gen = torch.Generator().manual_seed(358)
+        signatures = set()
+        for rows, pool, width in ((1, 1, 1), (7, 17, 17), (16, 128, 32)):
+            qv = torch.randn(8, rows, 512, generator=gen, dtype=torch.bfloat16).transpose(0, 1)
+            out = torch.empty(8, rows, 512, dtype=qv.dtype).transpose(0, 1)
+            self.assertEqual(qv.stride(), (512, rows * 512, 1))
+            self.assertEqual(out.stride(), (512, rows * 512, 1))
+            kv = torch.randn(pool, 1, 512, generator=gen, dtype=qv.dtype)
+            table = torch.randint(-1, pool, (rows, width), generator=gen, dtype=torch.int32)
+            lengths = torch.randint(0, width + 1, (rows,), generator=gen, dtype=torch.int32)
+            sink = torch.linspace(-1.0, 2.0, 8)
+            got, got_lse = self.op._launch(qv, kv, table, lengths, 512 ** -0.5, sink=sink, out=out)
+            signatures.add((
+                self._specialization_key(self.stage),
+                self._specialization_key(self.merge),
+            ))
+            ref, ref_lse = self.op._launch(qv.contiguous(), kv, table, lengths, 512 ** -0.5, sink=sink)
+            self.assertTrue(torch.equal(got.contiguous().view(torch.int16), ref.view(torch.int16)))
+            self.assertTrue(torch.equal(got_lse.view(torch.int32), ref_lse.view(torch.int32)))
+        self.assertEqual(len(signatures), 1)
 
     def test_interleaved_partials_and_batch_width_invariance(self):
         for page in (0, 1, 64, 256):

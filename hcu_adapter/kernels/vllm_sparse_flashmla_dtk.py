@@ -23,6 +23,27 @@ def _glm5next_packed_nope(cfg, architecture):
 
     model = getattr(cfg, 'model_config', None)
     text = getattr(model, 'hf_text_config', None)
+    if architecture == 'gfx938' and getattr(text, 'model_type', None) == 'glm5_next_text':
+        pc = cfg.parallel_config
+        kv = getattr(cfg, 'kv_transfer_config', None)
+        role = getattr(kv, 'kv_role', None)
+        if not (getattr(model, 'quantization', None) == 'hcu_glm5next_pd_channel_fp8'
+                and getattr(kv, 'kv_connector', None) == 'MooncakeConnector'
+                and ((role == 'kv_producer' and model.enforce_eager
+                      and (pc.prefill_context_parallel_size, pc.data_parallel_size) == (8, 1))
+                     or (role == 'kv_consumer'
+                         and (pc.prefill_context_parallel_size, pc.data_parallel_size) == (1, 8)))):
+            return False
+        return (
+            vllm_custom_ops_allowed()
+            and pc.tensor_parallel_size == pc.pipeline_parallel_size == pc.decode_context_parallel_size == 1
+            and pc.enable_expert_parallel and pc.all2all_backend == 'deepep_low_latency'
+            and cfg.kernel_config.moe_backend == 'deep_gemm'
+            and model.dtype == torch.bfloat16 and cfg.cache_config.cache_dtype == 'fp8_ds_mla'
+            and cfg.attention_config.hisparse_config is None
+            and (text.kv_lora_rank, text.qk_rope_head_dim, text.index_kpool) == (512, 0, 4)
+            and getattr(text, 'n_routed_experts', None) == 288
+        )
     if architecture != 'gfx936' or getattr(text, 'model_type', None) != 'glm5_next_text':
         return False
     parallel = cfg.parallel_config
@@ -155,8 +176,16 @@ def build_backend(vendor):
                 from hcu_adapter.bridges.vllm import detect_hcu
 
                 dtype = args[6] if len(args) > 6 else kwargs.get('kv_cache_dtype')
-                if dtype != 'fp8_ds_mla' or not _glm5next_packed_nope(cfg, detect_hcu().architecture):
-                    raise ValueError('HCU GLM5Next NoPE D512 requires qualified packed KV without MTP')
+                if dtype != 'fp8_ds_mla':
+                    raise ValueError('HCU GLM5Next NoPE D512 requires fp8_ds_mla for this layer')
+                arch = detect_hcu().architecture
+                if not _glm5next_packed_nope(cfg, arch):
+                    if arch == 'gfx936':
+                        raise ValueError('HCU GLM5Next NoPE D512 on gfx936 requires packed KV without MTP')
+                    if arch == 'gfx938':
+                        raise ValueError('HCU GLM5Next NoPE D512 on gfx938 requires a supported '
+                                         'P/D configuration with fp8_ds_mla')
+                    raise ValueError(f'HCU GLM5Next NoPE D512 is unsupported on {arch}')
             super().__init__(*args, **kwargs)
             parallel = cfg.parallel_config
             self._glm_current_stream = (

@@ -3,6 +3,9 @@
 > 团队仓库：adapter-das（内网私仓；克隆地址与凭据走团队流程）。
 > 从镜像到跑通的手工部署看 [docs/bootstrap.md](docs/bootstrap.md)。
 
+SGLang独立Rust Router补丁的源码准备、构建和适用边界见
+[Router补丁说明](docs/sglang-router-patches.md)；它不随adapter wheel自动应用。
+
 **许可证与第三方声明**：本仓库以 Apache-2.0 发布（[LICENSE](LICENSE)）；
 引入的外部开源源码（flash-linear-attention、vLLM、causal-conv1d）与内部
 仓库移植清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -5,7 +5,7 @@ from hcu_adapter.infra import hcu_env
 
 _PLATFORM_CLASS = 'hcu_adapter.bridges.sglang.HcuDiffusionPlatform'
 _PLATFORM_TYPE = None
-_SUPPORTED_ARCHES = frozenset({'gfx936'})
+_SUPPORTED_ARCHES = frozenset({'gfx928', 'gfx936', 'gfx938'})
 
 
 # anchor-baseline(②): main@5792cf6e provides diffusion OOT platforms and NonNvmlCudaPlatform.
@@ -65,6 +65,23 @@ def install_collective_policy():
             detail='Existing HCU custom-AR off/refusal policy; native Torch RCCL fallback',
         )
         GroupCoordinator.__init__ = initialize
+    return True
+
+
+def _install_gfx928_layernorm_modulate_fix():
+    """Replace the gfx928-incompatible inline reciprocal in the fused kernel.
+
+    DTK's gfx928 LLVM backend rejects the ``=f,f`` inline-asm constraint used
+    by SGLang's ``_rcp4`` helper.  The fused LayerNorm+modulate kernel only
+    needs the same reciprocal refinement, which Triton can express directly
+    with ordinary arithmetic on gfx928.
+    """
+    if hcu_env.arch_name() != 'gfx928':
+        return False
+    from sgl_kernel.layernorm_modulate_gfx928 import rcp4_gfx928
+    from sglang.kernels.kda_kernels import layernorm_modulate_triton as module
+
+    module._rcp4 = rcp4_gfx928
     return True
 
 
@@ -220,6 +237,7 @@ def get_platform_class():
                 detail='HCU diffusion OOT; native CUDA semantics, HIP hardware and non-NVML metadata',
             )
             sglang_diffusion_numerics.install()
+            _install_gfx928_layernorm_modulate_fix()
             install_collective_policy()
 
     _PLATFORM_TYPE = HcuDiffusionPlatform

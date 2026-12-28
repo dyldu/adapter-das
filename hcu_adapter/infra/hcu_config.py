@@ -69,6 +69,16 @@ class HcuConfigError(RuntimeError):
 # backends   selectable backend -> {status, note}
 
 BACKEND_CATALOG = {
+    "sglang_qwen3_parsers": {
+        "var": None,
+        "summary": "Qwen3 non-streaming tool parsing on SGLang 1.0.0 and 1.0.1",
+        "backends": {
+            "qwen3-compat": {
+                "status": "candidate",
+                "note": "Keep tool examples in reasoning",
+            },
+        },
+    },
     "sglang_qwen4_parsers": {
         "var": None,
         "summary": "Qwen4 reasoning and tool parsing on legacy SGLang",
@@ -247,7 +257,7 @@ BACKEND_CATALOG = {
     "qsa_mqa": {
         "var": None, "summary": "QSA indexer MQA on HCU",
         "backends": {
-            "boltops": {"status": "candidate", "note": "gfx936 BF16 QSA indexer with four 128-wide query heads; ragged prefill and paged decode. HCU_DISABLE_OPS=qsa_mqa selects the Torch reference."},
+            "boltops": {"status": "candidate", "note": "gfx936/gfx938 BF16 QSA, 4x128 heads. Supports ragged prefill and paged decode. HCU_DISABLE_OPS=qsa_mqa selects the Torch reference."},
             "torch": {"status": "candidate", "note": "Official Torch reference for unsupported geometry or disabled BoltOPs; in-tree HIP TileLang remains disabled."},
         },
     },
@@ -1028,7 +1038,7 @@ BACKEND_CATALOG = {
         "summary": "SGLang GDN MTP target verification",
         "backends": {
             "aiter_hip": {"status": "experimental",
-                          "note": "Opt-in packed H8/HV24 or H16/HV48 BF16 draft4 on gfx936/gfx938"},
+                          "note": "Opt-in packed H8/HV24, H16/HV32 or H16/HV48 BF16 draft4 on gfx936/gfx938"},
             "auto": {"status": "production",
                      "note": "default policy: qualified DTK2610 stack, BF16 packed "
                              "H8/HV24, FP32 state/snapshots, gfx936/gfx938, no fixed batch ceiling, draft4 -> AITER; "
@@ -1051,7 +1061,7 @@ BACKEND_CATALOG = {
             "aiter": {"status": "validated",
                       "note": "DTK aiter_moe; blockwise->ASM tuned csv, "
                               "channelwise->moe_c; rel 0.02-0.04 gate "
-                              "PASS (validation-host-18 gfx938); unlisted shapes "
+                              "PASS (validation-host-18 gfx938); gfx938 Qwen4 FP8 ASM gap fill; other misses "
                               "auto-fallback to triton; swiglu_limit overrides gemm1_clamp_limit at the vendor boundary"},
         },
     },

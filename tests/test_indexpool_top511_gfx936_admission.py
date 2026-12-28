@@ -8,6 +8,17 @@ SOURCE = Path(__file__).resolve().parents[1] / 'hcu_adapter/kernels/indexer_topk
 
 
 class FlashTop511DeviceTests(unittest.TestCase):
+    def test_variable_prefix_width_and_row_stride_are_runtime_args(self):
+        tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+        kernel = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                      and n.name == '_indexpool_top511_output')
+        args = {a.arg: a.annotation for a in kernel.args.args}
+        jit, = kernel.decorator_list
+        dynamic = next(k.value for k in jit.keywords if k.arg == 'do_not_specialize')
+        for name in ('WIDTH', 'XROW'):
+            self.assertIsNone(args[name])
+            self.assertIn(name, ast.literal_eval(dynamic))
+
     def test_qualified_93680_and_original_device_decision(self):
         tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
         node = next(n for n in tree.body if isinstance(n, ast.FunctionDef)

@@ -23,7 +23,8 @@ def _kernels():
 
 @lru_cache(maxsize=16)
 def _supported_device(device):
-    return torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0] == "gfx936"
+    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
+    return arch in ("gfx936", "gfx938")
 
 
 def _supported(q, k):

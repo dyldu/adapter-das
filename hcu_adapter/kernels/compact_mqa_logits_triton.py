@@ -5,9 +5,8 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
-def _compact(source, output, starts, ends, source_stride: tl.constexpr,
-             output_stride: tl.constexpr,
-             width: tl.constexpr, source_width: tl.constexpr, block: tl.constexpr):
+def _compact(source, output, starts, ends, source_stride, output_stride,
+             width, source_width, block: tl.constexpr):
     row = tl.program_id(0)
     col = tl.program_id(1) * block + tl.arange(0, block)
     start = tl.load(starts + row)

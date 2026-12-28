@@ -30,10 +30,8 @@ def install(_he=None) -> None:
     # DSA prefill/decode backend validator: the upstream constraint check
     # refuses the triton DSA backends off-HIP ("ROCm/HIP only"), but it
     # receives hip=get_platform().is_hip — which the platform seam flips to
-    # False. The triton DSA kernels are precisely what runs on HCU hardware
-    # (a ROCm-class card): validate the constraint with the hardware truth
-    # (hip=True) while every other judgement keeps the CUDA semantics.
-    # Governance §0.5: judgement layers translated, hardware stays truthful.
+    # False. Restore HIP validation except for the HCU FlashMLA KV DCP path,
+    # which upstream's ROCm Triton-only check does not know about.
     try:
         import hcu_adapter.infra.registry as _hreg
         import sglang.srt.arg_groups.overrides as _dsa_ov
@@ -41,18 +39,22 @@ def install(_he=None) -> None:
         def _hcu_dsa_constraint_hook(module):
             _orig = module._check_dsa_backend_constraints
 
-            def _hcu_check(*args, **kwargs):
-                # v0.5.22 grew dcp_size (kwarg); stay pass-through so later
-                # upstream signature drift cannot break the seam again.
-                kwargs["hip"] = True
-                return _orig(*args, **kwargs)
+            def _hcu_check(kv_cache_dtype, prefill_backend, decode_backend, **kwargs):
+                # SGLang resolves both backends before validation. Only hip
+                # and dcp_size are keyword-only in the 1.0 validator.
+                flashmla_dcp = (
+                    kwargs.get("dcp_size", 1) > 1
+                    and prefill_backend == decode_backend == "flashmla_kv"
+                )
+                kwargs["hip"] = not flashmla_dcp
+                return _orig(kv_cache_dtype, prefill_backend, decode_backend, **kwargs)
 
             _hreg.register(
                 "platform_detect",
                 _hcu_check,
                 target="sglang.srt.arg_groups.overrides:_check_dsa_backend_constraints",
                 mechanism=_hreg.MECH_SEAM,
-                detail="dsa-backend-validator hip=hardware-truth",
+                detail="dsa-backend-validator HIP except paired flashmla_kv DCP",
             )
             return _hcu_check
 
@@ -67,7 +69,7 @@ def install(_he=None) -> None:
                 _d["_check_dsa_backend_constraints"] = _fn
         logging.getLogger("hcu.adapter").info(
             "HCU adapter: DSA backend validator seam installed "
-            "(hip=hardware truth inside cuda semantics)"
+            "(HIP except paired flashmla_kv DCP)"
         )
     except Exception:
         logging.getLogger("hcu.adapter").warning(

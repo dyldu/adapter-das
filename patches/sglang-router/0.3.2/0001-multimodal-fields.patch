@@ -1,0 +1,145 @@
+--- a/src/protocols/chat.rs
++++ b/src/protocols/chat.rs
+@@ -221,6 +221,9 @@
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub reasoning_effort: Option<String>,
+ 
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub thinking: Option<Value>,
++
+     /// An object specifying the format that the model must output
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub response_format: Option<ResponseFormat>,
+--- a/src/protocols/common.rs
++++ b/src/protocols/common.rs
+@@ -190,11 +190,15 @@
+     pub url: String,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub detail: Option<String>, // "auto", "low", or "high"
++    #[serde(flatten)]
++    pub extra_fields: HashMap<String, Value>,
+ }
+ 
+ #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+ pub struct VideoUrl {
+     pub url: String,
++    #[serde(flatten)]
++    pub extra_fields: HashMap<String, Value>,
+ }
+ 
+ // ============================================================================
+--- a/src/routers/grpc/utils.rs
++++ b/src/routers/grpc/utils.rs
+@@ -1065,6 +1065,7 @@
+                     image_url: ImageUrl {
+                         url: "https://example.com/image.jpg".to_string(),
+                         detail: None,
++                        extra_fields: Default::default(),
+                     },
+                 },
+                 ContentPart::Text {
+@@ -1098,6 +1099,7 @@
+                     image_url: ImageUrl {
+                         url: "https://example.com/image.jpg".to_string(),
+                         detail: Some("high".to_string()),
++                        extra_fields: Default::default(),
+                     },
+                 },
+             ]),
+@@ -1156,6 +1158,7 @@
+                         image_url: ImageUrl {
+                             url: "https://example.com/image.jpg".to_string(),
+                             detail: None,
++                            extra_fields: Default::default(),
+                         },
+                     },
+                 ]),
+@@ -1183,6 +1186,7 @@
+                 image_url: ImageUrl {
+                     url: "https://example.com/image.jpg".to_string(),
+                     detail: None,
++                    extra_fields: Default::default(),
+                 },
+             }]),
+             name: None,
+@@ -1213,6 +1217,7 @@
+                         image_url: ImageUrl {
+                             url: "https://example.com/image.jpg".to_string(),
+                             detail: Some("low".to_string()),
++                            extra_fields: Default::default(),
+                         },
+                     },
+                 ]),
+--- /dev/null
++++ b/tests/request_field_preservation.rs
+@@ -0,0 +1,60 @@
++use serde_json::{json, Value};
++use smg::protocols::chat::ChatCompletionRequest;
++
++fn forwarded(input: &Value) -> Value {
++    let request: ChatCompletionRequest = serde_json::from_value(input.clone()).unwrap();
++    serde_json::to_value(request).unwrap()
++}
++
++#[test]
++fn image_extensions_are_preserved() {
++    let input = json!({"model":"fixture","messages":[{"role":"user","content":[
++        {"type":"image_url","image_url":{"url":"fixture","detail":"auto",
++        "max_long_side_pixel":112,"max_dynamic_patch":0,"min_dynamic_patch":1,"content_hash":"fixed"}}
++    ]}]});
++    assert_eq!(forwarded(&input)["messages"], input["messages"]);
++}
++
++#[test]
++fn video_extensions_and_zero_are_preserved() {
++    let input = json!({"model":"fixture","messages":[{"role":"user","content":[
++        {"type":"video_url","video_url":{"url":"fixture","fps":0.0,"max_frames":3,
++        "max_long_side_pixel":112,"max_tokens_per_frame":0,"max_image_tokens":12}}
++    ]}]});
++    assert_eq!(forwarded(&input)["messages"], input["messages"]);
++}
++
++#[test]
++fn malformed_media_extension_reaches_worker_validation() {
++    let input = json!({"model":"fixture","messages":[{"role":"user","content":[
++        {"type":"video_url","video_url":{"url":"fixture","fps":"invalid"}}
++    ]}]});
++    assert_eq!(forwarded(&input)["messages"], input["messages"]);
++}
++
++#[test]
++fn disabled_thinking_reaches_worker_policy() {
++    let input = json!({"model":"fixture","messages":[{"role":"user","content":"hi"}],
++        "thinking":{"type":"disabled"}});
++    assert_eq!(forwarded(&input)["thinking"], input["thinking"]);
++}
++
++#[test]
++fn absent_extensions_are_not_added() {
++    let input = json!({"model":"fixture","messages":[{"role":"user","content":[
++        {"type":"image_url","image_url":{"url":"fixture"}}
++    ]}]});
++    let output = forwarded(&input);
++    assert_eq!(output["messages"], input["messages"]);
++    assert!(output.get("thinking").is_none());
++}
++
++#[test]
++fn client_bootstrap_is_not_whitelisted() {
++    let input = json!({"model":"fixture","messages":[{"role":"user","content":"hi"}],
++        "bootstrap_host":"untrusted-client","bootstrap_room":123,"bootstrap_port":1});
++    let output = forwarded(&input);
++    assert!(output.get("bootstrap_host").is_none());
++    assert!(output.get("bootstrap_room").is_none());
++    assert!(output.get("bootstrap_port").is_none());
++}
+--- a/tests/tokenizer/chat_template_integration.rs
++++ b/tests/tokenizer/chat_template_integration.rs
+@@ -391,6 +391,7 @@
+                 image_url: ImageUrl {
+                     url: "https://example.com/image.jpg".to_string(),
+                     detail: None,
++                    extra_fields: Default::default(),
+                 },
+             },
+         ]),

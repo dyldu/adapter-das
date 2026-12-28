@@ -1,8 +1,18 @@
 # 算子档位矩阵（自动生成，勿手改）
 
-> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-22）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
+> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-25）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
+
+## sglang_qwen3_parsers
+
+Qwen3 non-streaming tool parsing on SGLang 1.0.0 and 1.0.1
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| qwen3-compat | candidate Keep tool examples in reasoning |
+
+路由变量：（auto）
 
 ## sglang_qwen4_parsers
 
@@ -211,7 +221,7 @@ QSA indexer MQA on HCU
 | 档位 | 状态 / 备注 |
 |---|---|
 | torch | candidate Official Torch reference for unsuppo |
-| boltops | candidate gfx936 BF16 QSA indexer with four 12 |
+| boltops | candidate gfx936/gfx938 BF16 QSA, 4x128 heads. |
 
 路由变量：（auto）
 
@@ -811,7 +821,7 @@ SGLang GDN MTP target verification
 |---|---|
 | triton | production explicit upstream rollback; also aut |
 | aiter | validated vendor verify bridge in gdn_aiter.py |
-| aiter_hip | experimental Opt-in packed H8/HV24 or H16/HV48 BF |
+| aiter_hip | experimental Opt-in packed H8/HV24, H16/HV32 or H |
 | auto | production default policy: qualified DTK2610 st |
 
 路由变量：`HCU_LINEAR_ATTN_GDN_VERIFY`

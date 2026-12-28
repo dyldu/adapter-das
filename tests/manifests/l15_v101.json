@@ -1,0 +1,22 @@
+{
+  "schema_version": "1",
+  "manifest_id": "sglang-v1.0.1-l15-binding-v1",
+  "layer": "L1.5-model-smoke",
+  "upstream": {
+    "project": "sglang",
+    "version": "v1.0.1@48602b70 (2026-12-18)",
+    "binding_files": {
+      "python/pyproject.toml": "a0593b5a91751736886ee6b7e7f2aa75203789bb67442af17270bfe2cb5bdb94",
+      "python/sglang/version.py": "b10f7d9ea276972352b1e9de0eb0bbb47d8ebe64c29469e15ea016a12019bb22"
+    },
+    "tree_markers": ["python/sglang", "test/registered"]
+  },
+  "defaults": {
+    "device_count": 1,
+    "needs_server": false,
+    "needs_model_weights": false,
+    "external_network": false,
+    "classification": "L1.5",
+    "route_evidence": "family-matrix"
+  }
+}

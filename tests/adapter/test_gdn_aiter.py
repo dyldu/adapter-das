@@ -516,26 +516,41 @@ def test_auto_batch_size_does_not_limit_valid_contract(arch, n):
         assert forwarded[name] is p[name]
     assert probes == ([0] if n else [])
 
-def hip_inputs(n=4):
+def hip_inputs(n=4, hv=48, heads=16):
     p = auto_inputs()
     tokens = n * 4
-    qkv_strides = (tokens * 10240, 10240, 128, 1)
+    width = (2 * heads + hv) * 128
+    qkv_strides = (tokens * width, width, 128, 1)
     p.update(
-        q=TensorMetadata((1, tokens, 16, 128), strides=qkv_strides),
-        k=TensorMetadata((1, tokens, 16, 128), strides=qkv_strides),
-        v=TensorMetadata((1, tokens, 48, 128), strides=qkv_strides),
-        a=TensorMetadata((tokens, 48), strides=(96, 1)),
-        b=TensorMetadata((tokens, 48), strides=(96, 1)),
-        A_log=TensorMetadata((48,), "fp32"),
-        dt_bias=TensorMetadata((48,)),
-        initial_state_source=TensorMetadata((n + 3, 48, 128, 128), "fp32"),
+        q=TensorMetadata((1, tokens, heads, 128), strides=qkv_strides),
+        k=TensorMetadata((1, tokens, heads, 128), strides=qkv_strides),
+        v=TensorMetadata((1, tokens, hv, 128), strides=qkv_strides),
+        a=TensorMetadata((tokens, hv), strides=(2 * hv, 1)),
+        b=TensorMetadata((tokens, hv), strides=(2 * hv, 1)),
+        A_log=TensorMetadata((hv,), "fp32"),
+        dt_bias=TensorMetadata((hv,)),
+        initial_state_source=TensorMetadata((n + 3, hv, 128, 128), "fp32"),
         initial_state_indices=TensorMetadata((n,), "i32"),
         cu_seqlens=TensorMetadata((n + 1,), "i32"),
-        intermediate_states_buffer=TensorMetadata((n + 3, 4, 48, 128, 128), "fp32"),
+        intermediate_states_buffer=TensorMetadata((n + 3, 4, hv, 128, 128), "fp32"),
         intermediate_state_indices=TensorMetadata((n,), "i32"),
         retrieve_parent_token=TensorMetadata((n, 4), "i32"),
     )
     return p
+
+
+@pytest.mark.parametrize("arch,policy,expected", [
+    ("gfx938:sramecc+:xnack-", "aiter_hip", "aiter"),
+    ("gfx936", "aiter_hip", "aiter"),
+    ("gfx936", "auto", "upstream"),
+    ("gfx938", "auto", "upstream"),
+    ("gfx942", "aiter_hip", "upstream"),
+])
+def test_qwen4_hip_verify_routing(arch, policy, expected):
+    ns, vendor = faces()
+    torch, _ = auto_torch(arch)
+    fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], torch, policy=policy)
+    assert fn(**hip_inputs(hv=32)) == expected
 
 
 @pytest.mark.parametrize("n", [1, 24, 48, 512])
@@ -595,6 +610,16 @@ def test_hip_verify_uses_native_with_packed_tp2_metadata(arch):
     fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], torch, policy="aiter_hip")
     assert fn(**auto_inputs()) == "aiter"
     assert probes == [0]
+
+
+@pytest.mark.parametrize("policy", ["auto", "aiter_hip"])
+def test_qwen4_tp4_verify_keeps_upstream(policy):
+    ns, vendor = faces()
+    torch, probes = auto_torch("gfx938")
+    fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], torch, policy=policy)
+    assert fn(**hip_inputs(heads=4, hv=8)) == "upstream"
+    assert not probes
+    assert [backend for backend, _ in ns["calls"]] == ["upstream"]
 
 
 def test_hip_verify_leaves_unqualified_head_pair_on_upstream():
