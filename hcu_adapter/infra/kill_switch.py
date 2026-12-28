@@ -71,7 +71,6 @@ SWITCHES = {
     "vllm_sparse_indexer": ("vLLM C4 indexer public OOT compatibility; fresh-process stock fallback", "HCU_VLLM_SPARSE_INDEXER_IMPL"),
     "vllm_compressor_gemm": ("V4.1 compressor Split-K projection, falls back to native torch.mm", None),
     "vllm_mla_step_hoist": ("V4.1 eager sparse MLA metadata reuse, rebuild per invocation", None),
-    "vllm_mhc_stage2": ("V4.1 mHC LightOp Stage-2, retain the Triton reduction", None),
     "vllm_mhc_seam_norm": ("V4.1 mHC seam norm, keep the paired RMS/INT8 path", None),
     "vllm_qkv_rope": ("V4.1 fused Q/KV RoPE, keep the native operation", None),
     "vllm_qkv_norm_int8": ("V4.1 Q/KV INT8 norm, keep separate normalization and quantization", None),
