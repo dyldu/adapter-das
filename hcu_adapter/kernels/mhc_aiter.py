@@ -488,7 +488,7 @@ class MhcAiterRuntime:
     def boundary(self, residual, fn, scale, base, previous, x, post_in, comb_in,
                  rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat, *,
                  norm_weight=None, norm_eps=1e-6):
-        """Fused 2-launch mHC boundary with optional exact RMSNorm and INT8."""
+        """Shifted mHC with optional RMSNorm and INT8 handoff."""
         updated, post, comb, out_layer, pre = self._run_boundary(
             residual, fn, scale, base, previous, x, post_in, comb_in,
             rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat,

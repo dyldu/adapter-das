@@ -29,8 +29,10 @@ AITER 模式的 delayed Pre 保持两段式：stage1 使用 `mhc_pre_gemm_sqrsum
 `HCU_VLLM_MHC_MEGA` 接受显式 `0` 和 `1`。在 gfx938 的 AITER 模式下，Adapter
 直接检查 DeepGEMM 的 `mega_mhc` 和 `mega_mhc_prepare_fn` 原生绑定及参数接口，不再
 绑定特定 vLLM 构建号。检查通过时，所有兼容 DeepGEMM 构建默认全局开启 Mega mHC
-（覆盖 Prefill 与 Decode，不再限定 PCP4/PCP8）；其中 `0 < tokens <= 64` 且满足
-TileLang boundary 条件的小 batch 仍保留原有 `hcu_adapter_mhc_boundary` 快路径，
+（覆盖 Prefill 与 Decode，不再限定 PCP4/PCP8）；常规完整接缝按每个 rank 的输入行数 M 分流。
+`0 < M < 64` 时，符合条件的 W4A8 接缝优先使用 LightOP `fuse_mhc`。
+`M >= 64` 时，符合条件的完整接缝优先使用 DeepGEMM `mega_mhc`。
+
 `HCU_VLLM_MHC_MEGA=0` 可显式关闭。接口检查失败时，启动日志会记录 DeepGEMM 版本和
 原因，使用普通 mHC 路径。
 显式 `1` 需要 aiter 模式、gfx938、vLLM 0.33 和包含 Mega mHC 的 DeepGEMM 构建。
@@ -232,25 +234,17 @@ draft M42 43.519→29.333 µs。M257 的直接边界调用反而变慢，
 Packed mHC weights refresh existing buffers in place after weight changes,
 preserving addresses captured by Graph. The pre-only custom op returns only
 new tensors; Python restores the passthrough residual outside the op, avoiding
-an undeclared input/output alias. The norm path uses the small-row boundary only through
-M=64 and retains Mega for larger rows. Inverse-RoPE version-1 admission cannot
+an undeclared input/output alias. For a full shifted seam the small-row path ends at
+M=63. Mega takes priority from M=64, including the threshold itself. Inverse-RoPE version-1 admission cannot
 bypass qualification; compressor fusion declines batch-invariant mode.
-Optional LightOp import/probe failures fall back, while OOM propagates;
-block_k/num_warps reach the fallback kernel. Sparse decode cache keys include
-source tensor versions.
-
-Source: `00c9e5c5738cf2a961b91d5b8f577833c329e03a`. Current CPU contracts:
-161 passed, four device cases skipped. The optional-LightOp CPU test injects
-only the probe module to avoid import-time device discovery; it does not run
-a vendor kernel. New device, Graph and model/performance qualification remains
-required. The companion native LightOp fix is outside this Adapter PR.
+The boundary forwards `block_k` and `num_warps`. Sparse decode cache keys
+include source tensor versions.
 
 ## Additional community review corrections (2026-12-14)
 
 The no-pre-mix boundary always allocates an independent collapse output. In
 particular, an M=1 slice may already be contiguous; `.contiguous()` cannot be
-used to guarantee storage independence. CPU checks cover LightOp/fallback
-branches and output mutation; the real gfx938 no-mix/no-norm Post path passes
+used to guarantee storage independence. CPU checks cover output mutation; the real gfx938 no-mix/no-norm Post path passes
 custom-op schema/FakeTensor opcheck and changing-input HIP Graph replay.
 
 Forward-context selector/plan caching now refuses tensors without a version
@@ -275,28 +269,41 @@ including empty rows, eager execution, an initial Graph replay and two replays
 after in-place changes to source values, both length banks and positions.
 This correction changes tests and documentation only.
 
-Optional LightOp Stage-2 now remembers a missing module or callable export in
-its process, so forty repeated missing-entry probes fall back with one import
-attempt and one warning. The state resets after fork or replacement of the
-owning modules/exports. The environment switch is still checked on every call,
-and capability remains device-specific. Internal dependency/import failures,
-capability errors and call errors remain retryable; their warnings are limited
-to once per minute for each owner and failure phase. OOM continues to propagate
-from import, capability and execution, including consecutive calls.
-
 Sparse decode rejects inference tensor cache keys through `torch.is_inference`
 before reading `_version`, avoiding a repeated exception on this hot path.
 Other versionless wrappers still use the existing exception fallback, and
-inference selectors/plans still recompute after mutation. CPU regressions cover
-forty repeated boundary fallbacks and transient retries as well as module
-replacement, runtime switch changes and a real fork; device qualification
-remains a separate gate.
+inference selectors/plans still recompute after mutation.
 
-Round-four relevant Adapter CPU checks pass 213 cases (6 GPU skips on that CPU run); the complete TRA-114 file passes all 26 cases on gfx938. The same forty-call missing-entry probe now emits one warning. The full native/Graph and OOM/fallback checks are retained.
+## DSV4.1 W4A8 shifted mHC routing
 
-The throttled Stage-2 failure logger is classified as a per-process warning
-under the existing startup-log policy. It stays visible for each worker; the
-classification does not demote failures or exempt other warning sites.
+M is the local row count of `residual`, including any graph padding. With
+the v0.33.0 Plugin, the gfx938 AITER defaults and compatible libraries,
+a full shifted seam has these two paths.
+
+- For 1–63 rows the LightOP `fuse_mhc` API computes the preceding post,
+  projection, mix gates, collapse and RMSNorm. Inside the owned decoder
+  scope its BF16 result carries INT8 codes and FP32 scales for the next
+  projection. Neither Triton partials nor a second RMSNorm run on this path.
+- From 64 rows the existing DeepGEMM `mega_mhc` path takes priority. The
+  Adapter keeps the BF16 collapse and applies the requested decoder norm
+  once, with the existing scoped INT8 handoff.
+
+A model entry, an Engram injection between post and pre, or a missing
+previous mix cannot use the full shifted interface. Unsupported inputs
+keep the existing split or delayed path. A call without a norm weight
+must return an unnormalized collapse. Older LightOP wheels lacking
+`prepare_fuse_mhc_weight` or the `return_int8` argument leave the
+separate attention RMS/INT8 pair active. Vendor execution errors and
+out-of-memory errors propagate.
+
+LightOP packs have a separate cache key from Triton packs. Both follow
+the same version, stream and weight-update rules. Projection and post
+rounding differ across implementations, so qualify with numeric tolerances.
+
+Upgrade the Adapter and Plugin together and recapture graphs. Remove
+the retired `vllm_mhc_stage2` entry from `HCU_DISABLE_OPS` if present.
+`vllm_mhc_seam_norm` keeps the separate norms and `vllm_mhc` disables
+the Adapter mHC bridge. No new environment variable is required.
 
 ## Capture and eager cache ownership
 
@@ -358,6 +365,5 @@ rounding effects, use the existing `HCU_DISABLE_OPS=vllm_compressor_gemm` and
 restart workers before capturing graphs.
 
 No additional environment variable is required. The same existing disable
-list recognizes `vllm_mla_step_hoist` for eager MLA reuse, `vllm_mhc_stage2`
-for the optional LightOp reduction and `vllm_mhc_seam_norm` for seam fusion.
+list recognizes `vllm_mla_step_hoist` for eager MLA reuse.
 Unqualified paths continue to fall back automatically.

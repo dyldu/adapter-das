@@ -284,7 +284,7 @@ def _mega_seams(s, monkeypatch):
     s.modules['hcu_adapter.kernels.mhc_aiter'] = SimpleNamespace(
         MhcAiterRuntime=lambda *args: aiter_runtime)
     monkeypatch.setitem(sys.modules, 'hcu_adapter.kernels.mhc_boundary_triton',
-                        SimpleNamespace(supported=lambda *args: False))
+                        SimpleNamespace(MEGA_MIN_ROWS=64, supported=lambda *args: False))
     fake = object()
     s.modules['hcu_adapter.kernels.mhc_fused_triton'] = SimpleNamespace(
         pre_mix_collapse=fake, pre_mix_collapse_meta=object())
@@ -759,6 +759,8 @@ def test_delayed_wrapper_uses_dense_weight_not_optional_packed_cache(packed, rou
                   and n.name == "_declare_aiter")
     cls = next(n for n in parent.body if isinstance(n, ast.ClassDef)
                and n.name == "HcuMHCPreDelayedOp")
+    from hcu_adapter.kernels.mhc_boundary_triton import MEGA_MIN_ROWS
+
     captured, predicates, health_calls, post_calls = [], [], [], []
     result = (object(), object(), object(), object())
 
@@ -785,6 +787,7 @@ def test_delayed_wrapper_uses_dense_weight_not_optional_packed_cache(packed, rou
         torch=SimpleNamespace(ops=SimpleNamespace(vllm=SimpleNamespace(
             hcu_adapter_mhc_delayed=op, hcu_adapter_mhc_boundary=op,
             hcu_adapter_mhc_boundary_pre=op, hcu_adapter_mhc_mega_seam=op))),
+        MEGA_MIN_ROWS=MEGA_MIN_ROWS,
         _failure="latched provider failure" if latched else None,
         MhcCompatibilityError=module.MhcCompatibilityError,
         mega=SimpleNamespace(supported=supported) if route.startswith("mega") else None,
@@ -829,13 +832,17 @@ def test_delayed_wrapper_uses_dense_weight_not_optional_packed_cache(packed, rou
 
 
 @pytest.mark.parametrize("m,sublayer_out,expected_op", [
-    (64, None, "boundary_pre"),
-    (64, object(), "boundary"),
+    (63, None, "boundary_pre"),
+    (64, None, "boundary_pre"),  # No preceding post, so Mega cannot run.
+    (1, object(), "boundary"),
+    (63, object(), "boundary"),
+    (64, object(), "mega_norm"),
     (65, object(), "mega_norm"),
     (128, object(), "mega_norm"),
 ])
-def test_delayed_wrapper_norm_weight_routes_m_le_64_to_boundary_and_gt_64_to_mega(
-        m, sublayer_out, expected_op):
+@pytest.mark.parametrize("with_norm", [False, True])
+def test_delayed_wrapper_full_seam_selects_mega_starting_at_64(
+        m, sublayer_out, expected_op, with_norm):
     import ast
     from pathlib import Path
 
@@ -844,6 +851,8 @@ def test_delayed_wrapper_norm_weight_routes_m_le_64_to_boundary_and_gt_64_to_meg
                   and n.name == "_declare_aiter")
     cls = next(n for n in parent.body if isinstance(n, ast.ClassDef)
                and n.name == "HcuMHCPreDelayedOp")
+    from hcu_adapter.kernels.mhc_boundary_triton import MEGA_MIN_ROWS
+
     calls = []
     out_layer = object()
     normed_layer = object()
@@ -882,6 +891,7 @@ def test_delayed_wrapper_norm_weight_routes_m_le_64_to_boundary_and_gt_64_to_meg
                 hcu_adapter_mhc_mega_seam=make_op("mega"),
             )),
         ),
+        MEGA_MIN_ROWS=MEGA_MIN_ROWS,
         _failure=None,
         MhcCompatibilityError=module.MhcCompatibilityError,
         mega=SimpleNamespace(supported=lambda *args: args[6] is None and args[7] is not None),
@@ -897,7 +907,7 @@ def test_delayed_wrapper_norm_weight_routes_m_le_64_to_boundary_and_gt_64_to_meg
     exec(compile(ast.Module(body=[cls], type_ignores=[]), "<delayed-norm-wrapper>", "exec"),
          namespace)
     residual = FakeTensor((m, 4, 5120))
-    norm_weight = FakeTensor((5120,))
+    norm_weight = FakeTensor((5120,)) if with_norm else None
     dense_fn, scale, base, pre_mix, post_mix, comb_mix = (object() for _ in range(6))
 
     output = namespace["HcuMHCPreDelayedOp"]().forward_hip(
@@ -910,6 +920,9 @@ def test_delayed_wrapper_norm_weight_routes_m_le_64_to_boundary_and_gt_64_to_meg
         assert output == (residual, "p", "c", out_layer, "pre")
     elif expected_op == "boundary":
         assert [c[0] for c in calls] == ["boundary"]
+        assert output == ("upd", "p", "c", out_layer, "pre")
+    elif not with_norm:
+        assert [c[0] for c in calls] == ["mega"]
         assert output == ("upd", "p", "c", out_layer, "pre")
     else:
         assert [c[0] for c in calls] == ["mega", "norm"]

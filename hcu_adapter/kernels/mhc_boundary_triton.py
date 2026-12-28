@@ -5,24 +5,39 @@ Adapted from SGLang mhc_boundary_hip.py (Apache-2.0), source SHA256
 58ef20e278484a8d8b47f522aa742b8b1757c0fe5bf3e574e100f1bdd2b6f602. Preserve this serving implementation's distinct Post FMA
 and BF16 storage boundaries; no Core or provider symbols are changed.
 """
+import inspect
 import logging
 import math
-import os
-import sys
-import time
 import weakref
-from importlib import import_module
+from functools import cache
 
 import torch
 import triton
 import triton.language as tl
 
-from hcu_adapter.infra.kill_switch import op_disabled
-
-_LOG = logging.getLogger('hcu.adapter')
+_LOG = logging.getLogger("hcu.adapter")
 _PACKED_FN_CACHE = {}
-_LIGHTOP_STAGE2_MODULES = ('lightop', 'lightop.attention', 'lightop.attention.mhc')
-_LIGHTOP_STAGE2_STATE = None
+MEGA_MIN_ROWS = 64
+
+
+@cache
+def load_fuse_mhc():
+    """Resolve the full shifted mHC API once, before graph capture on W4A8."""
+    try:
+        from lightop.attention.mhc import fuse_mhc, prepare_fuse_mhc_weight
+
+        # Earlier wheels exported a BF16-only wrapper with the same name.
+        inspect.signature(fuse_mhc).bind(
+            *([None] * 9), num_sinkhorn_iters=20, hc_norm_eps=1e-6,
+            hc_pre_eps=1e-6, hc_post_scale=2.0, sinkhorn_eps=1e-6,
+            rmsnorm_eps=1e-6, combine_fma=False, return_int8=True)
+        inspect.signature(prepare_fuse_mhc_weight).bind(None)
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except (ImportError, OSError, TypeError, ValueError, RuntimeError) as error:
+        _LOG.info('LightOP fuse_mhc with INT8 unavailable, keeping split mHC: %s', error)
+        return None
+    return fuse_mhc, prepare_fuse_mhc_weight
 
 
 def _pack_dense_fn(fn, block_k=32):
@@ -32,31 +47,28 @@ def _pack_dense_fn(fn, block_k=32):
     return padded.permute(2, 1, 3, 0).contiguous()
 
 
-def _alloc_packed_fn(fn, block_k=32):
-    slices = 5120 // block_k
-    with torch.inference_mode(False):
-        with torch.no_grad():
-            return torch.empty((slices, 4, block_k, 32), dtype=torch.float32, device=fn.device)
+def _pack_weight(fn, layout):
+    # Triton layouts are keyed by block_k. A provider's own prepare function
+    # is a distinct key even for the same FP32 source weight.
+    return layout(fn) if callable(layout) else _pack_dense_fn(fn, layout)
 
 
-def _fn_matches_cache(fn, block_k, packed):
-    if not isinstance(fn, torch.Tensor):
+def _fn_matches_cache(fn, layout, packed):
+    if (not isinstance(fn, torch.Tensor) or tuple(fn.shape) != (24, 20480)
+            or fn.dtype != torch.float32 or not fn.is_cuda or packed.device != fn.device):
         return False
-    slices = 5120 // block_k
-    return (tuple(fn.shape) == (24, 20480)
-            and fn.dtype == torch.float32
-            and fn.is_cuda
-            and tuple(packed.shape) == (slices, 4, block_k, 32)
-            and packed.dtype == torch.float32
-            and packed.device == fn.device)
+    if callable(layout):
+        return packed.dtype == torch.bfloat16 and packed.is_contiguous()
+    return (tuple(packed.shape) == (5120 // layout, 4, layout, 32)
+            and packed.dtype == torch.float32)
 
 
 def _refresh_cached_weights(*, mark_dirty):
     for key, entry in list(_PACKED_FN_CACHE.items()):
         ref, _version, _dirty, (packed, event, stream_id) = entry
         fn = ref()
-        block_k = key[1]
-        if fn is None or not _fn_matches_cache(fn, block_k, packed):
+        layout = key[1]
+        if fn is None or not _fn_matches_cache(fn, layout, packed):
             _PACKED_FN_CACHE.pop(key, None)
             continue
         try:
@@ -72,7 +84,7 @@ def _refresh_cached_weights(*, mark_dirty):
             stream.wait_event(event)
             packed.record_stream(stream)
         with torch.inference_mode():
-            packed.copy_(_pack_dense_fn(fn, block_k))
+            packed.copy_(_pack_weight(fn, layout))
         event = torch.cuda.Event()
         event.record(stream)
         entry[1] = version
@@ -91,9 +103,14 @@ def refresh_packed_weights():
 
 
 def _pack_fn(fn, block_k=32):
-    """Pack dense fn [24, 20480] FP32 -> [5120 // block_k, 4, block_k, 32] FP32.
+    """Pack the dense projection into the Triton block layout."""
+    return _cached_weight(fn, block_k)
 
-    Keyed by (id(fn), block_k) with version-counter + dirty-flag verification
+
+def _cached_weight(fn, layout):
+    """Cache Triton and LightOP weights independently.
+
+    Keyed by (id(fn), layout) with version-counter + dirty-flag verification
     and weakref cleanup. When fn._version advances or weights are invalidated,
     refresh the existing cached buffer in-place via .copy_() so already-captured
     HIP graphs continue reading updated weights at the same device address.
@@ -101,30 +118,30 @@ def _pack_fn(fn, block_k=32):
     is active without a clean cached entry, pack into a private buffer.
     """
     if torch.is_inference(fn):
-        return _pack_dense_fn(fn, block_k)
-    key = (id(fn), block_k)
+        return _pack_weight(fn, layout)
+    key = (id(fn), layout)
     stream = torch.cuda.current_stream(fn.device)
     try:
         version = fn._version
     except RuntimeError:
         _PACKED_FN_CACHE.pop(key, None)
-        return _pack_dense_fn(fn, block_k)
+        return _pack_weight(fn, layout)
 
     entry = _PACKED_FN_CACHE.get(key)
     if entry is not None:
         ref, cached_version, dirty, (packed, event, stream_id) = entry
-        if ref() is fn and _fn_matches_cache(fn, block_k, packed):
+        if ref() is fn and _fn_matches_cache(fn, layout, packed):
             refresh = cached_version != version or dirty
             if torch.cuda.is_current_stream_capturing():
                 # Capture records writes for later replay. It cannot publish a
                 # refreshed shared buffer to eager callers or an older graph.
-                return _pack_dense_fn(fn, block_k) if refresh else packed
+                return _pack_weight(fn, layout) if refresh else packed
             if stream.cuda_stream != stream_id:
                 stream.wait_event(event)
                 packed.record_stream(stream)
             if refresh:
                 with torch.inference_mode():
-                    packed.copy_(_pack_dense_fn(fn, block_k))
+                    packed.copy_(_pack_weight(fn, layout))
                 event = torch.cuda.Event()
                 event.record(stream)
                 entry[1] = version
@@ -134,10 +151,10 @@ def _pack_fn(fn, block_k=32):
         _PACKED_FN_CACHE.pop(key, None)
 
     if torch.cuda.is_current_stream_capturing():
-        return _pack_dense_fn(fn, block_k)
-    packed = _alloc_packed_fn(fn, block_k)
-    with torch.inference_mode():
-        packed.copy_(_pack_dense_fn(fn, block_k))
+        return _pack_weight(fn, layout)
+    # A persistent buffer must also be writable outside inference mode.
+    with torch.inference_mode(False), torch.no_grad():
+        packed = _pack_weight(fn, layout)
     event = torch.cuda.Event()
     event.record(stream)
     ref = weakref.ref(
@@ -147,62 +164,6 @@ def _pack_fn(fn, block_k=32):
     )
     _PACKED_FN_CACHE[key] = [ref, version, False, (packed, event, stream.cuda_stream)]
     return packed
-
-
-def _lightop_stage2_state():
-    global _LIGHTOP_STAGE2_STATE
-    modules = tuple(sys.modules.get(name) for name in _LIGHTOP_STAGE2_MODULES)
-    exports = vars(modules[-1]) if modules[-1] is not None else {}
-    owners = modules + (exports.get('mhc_stage2_dual'), exports.get('supports_mhc_stage2_dual'))
-    state = _LIGHTOP_STAGE2_STATE
-    if (state is None or state['pid'] != os.getpid()
-            or any(old is not new for old, new in zip(state['owners'], owners))):
-        # Keep owners alive so replacement cannot recycle an object's identity.
-        state = {'pid': os.getpid(), 'owners': owners, 'unavailable': False, 'warnings': {}}
-        _LIGHTOP_STAGE2_STATE = state
-    return state
-
-
-def _warn_lightop_stage2(message, error):
-    warnings = _lightop_stage2_state()['warnings']
-    now = time.monotonic()
-    previous = warnings.get(message)
-    if previous is None or now - previous >= 60:
-        warnings[message] = now
-        _LOG.warning(message, error)
-
-
-def stage2_lightop_available(device=None):
-    """Probe capability per call; cache only missing modules/exports per process owner."""
-    if op_disabled('vllm_mhc_stage2'):
-        return None
-    if _lightop_stage2_state()['unavailable']:
-        return None
-    message = 'LightOp mhc_stage2_dual capability probe failed, falling back: %s'
-    try:
-        module = import_module('lightop.attention.mhc')
-    except torch.cuda.OutOfMemoryError:
-        raise
-    except (ImportError, OSError, RuntimeError) as error:
-        if isinstance(error, ModuleNotFoundError) and error.name in _LIGHTOP_STAGE2_MODULES:
-            _lightop_stage2_state()['unavailable'] = True
-        _warn_lightop_stage2(message, error)
-        return None
-    try:
-        mhc_stage2_dual = getattr(module, 'mhc_stage2_dual', None)
-        supports_mhc_stage2_dual = getattr(module, 'supports_mhc_stage2_dual', None)
-        if not callable(mhc_stage2_dual) or not callable(supports_mhc_stage2_dual):
-            _lightop_stage2_state()['unavailable'] = True
-            _warn_lightop_stage2(message, ImportError('LightOp Stage-2 callable exports unavailable'))
-            return None
-        if not supports_mhc_stage2_dual(device):
-            return None
-    except torch.cuda.OutOfMemoryError:
-        raise
-    except (ImportError, OSError, RuntimeError) as error:
-        _warn_lightop_stage2(message, error)
-        return None
-    return mhc_stage2_dual
 
 
 def _norm_supported(residual, norm_weight, norm_eps):
@@ -376,7 +337,7 @@ def _mix_reduce(
     EPS: tl.constexpr,
     POST_MULT: tl.constexpr,
 ):
-    """One program per row of _mix_row (fallback Stage 2 when LightOp is off/unavailable)."""
+    """Reduce the partials and compute the mHC coefficients, one program per row."""
     _mix_row(
         tl.program_id(0),
         part_mix_ptr,
@@ -500,23 +461,51 @@ def _boundary_partials_packed(
         )
 
 
+def _try_fuse_mhc(residual, fn, scale, base, previous, x, post_in, comb_in,
+                  rms_eps, norm_weight, norm_eps, emit_int8, post_mult, eps, repeat):
+    """Run a full, normalized shifted seam. The bridge has checked the BF16 ABI."""
+    if (x is None or previous is None or norm_weight is None
+            or not 0 < residual.shape[0] < MEGA_MIN_ROWS
+            or not residual.is_cuda or residual.shape[1:] != (4, 5120)
+            or any(t.data_ptr() % 16 for t in (x, residual, previous, post_in, comb_in, norm_weight))):
+        return None
+    provider = load_fuse_mhc()
+    if provider is None:
+        return None
+    fuse, prepare = provider
+    packed = _cached_weight(fn, prepare)
+    # The original Triton collapse uses enable_fp_fusion=False. Keep separate
+    # multiply/add for that sum. Post and the projection may round differently.
+    outputs = fuse(
+        x, residual, previous, post_in.view(-1, 4, 1), comb_in, packed,
+        scale, base, norm_weight, num_sinkhorn_iters=repeat,
+        hc_norm_eps=rms_eps, hc_pre_eps=eps, hc_post_scale=post_mult,
+        sinkhorn_eps=eps, rmsnorm_eps=norm_eps, combine_fma=False,
+        return_int8=emit_int8)
+    updated, normalized, pre, post, comb = outputs[:5]
+    codes, scales = outputs[5:] if emit_int8 else (None, None)
+    return updated, post, comb, normalized, pre, codes, scales
+
+
 @torch.inference_mode()
 def boundary_with_norm(residual, fn, scale, base, previous, x=None, post_in=None, comb_in=None,
                        rms_eps=1.e-20, *, block_k=32, warps=None,
                        norm_weight=None, norm_eps=1e-6,
                        emit_int8=False, post_mult=2.0, eps=1e-6, repeat=20):
-    """Fused 2-launch mHC boundary + exact RMSNorm + dynamic INT8.
+    """Shifted mHC boundary with optional RMSNorm and dynamic INT8.
 
     Returns (updated, post, comb, layer_or_normed, pre, q_out, q_scales).
     When has_post is False (x is None), updated is None so callers can keep
     custom ops non-aliasing without returning input residual directly.
     When norm_weight is None, q_out and q_scales are None and layer_or_normed is
-    the unnormalized BF16 collapse. When norm_weight is provided, Stage 2 runs
-    LightOp mhc_stage2_dual (concurrent exact hipcub::BlockReduce RMSNorm/INT8
-    and DPP4 Sinkhorn), or cleanly falls back to Triton _mix_reduce + rms_int8_cpp /
-    rms_norm when Stage-2 is disabled, slices are outside (80, 160), or LightOp
-    is unavailable/unsupported.
+    the unnormalized BF16 collapse. LightOP handles eligible small normalized
+    seams in full. Otherwise use the original Triton reduction and optional norm.
     """
+    fused = _try_fuse_mhc(
+        residual, fn, scale, base, previous, x, post_in, comb_in,
+        rms_eps, norm_weight, norm_eps, emit_int8, post_mult, eps, repeat)
+    if fused is not None:
+        return fused
     m, hc, h = residual.shape
     has_post = x is not None
     has_combine = previous is not None
@@ -571,35 +560,7 @@ def boundary_with_norm(residual, fn, scale, base, previous, x=None, post_in=None
     layer = (layer_buf if has_combine else
              res_out_arg[:, 0].clone(memory_format=torch.contiguous_format))
 
-    stage2_fn = (
-        stage2_lightop_available(residual.device)
-        if slices in (80, 160)
-        else None
-    )
-    if stage2_fn is not None and (
-            norm_weight is None
-            or (layer.data_ptr() % 16 == 0
-                and norm_weight.is_contiguous()
-                and norm_weight.data_ptr() % 16 == 0)):
-        try:
-            pre, post, comb, y_out, q_out, q_scales = stage2_fn(
-                mix, square, scale, base,
-                layer if norm_weight is not None else None,
-                norm_weight,
-                float(rms_eps), float(eps), float(post_mult), float(norm_eps),
-                int(repeat), bool(emit_int8 and norm_weight is not None),
-            )
-            out_layer = y_out if norm_weight is not None else layer
-            return updated, post, comb, out_layer, pre, q_out, q_scales
-        except torch.cuda.OutOfMemoryError:
-            raise
-        except (ImportError, OSError, RuntimeError) as error:
-            _warn_lightop_stage2(
-                'LightOp mhc_stage2_dual rejected call, falling back to Triton Stage-2: %s',
-                error,
-            )
-
-    # Fallback Stage 2 (Triton _mix_reduce + rms_int8_cpp / rms_norm).
+    # Stage 2: reduce the partials and compute pre, post and comb.
     scratch = torch.empty((m, 32), device=residual.device, dtype=torch.float32)
     pre = torch.empty((m, 4), device=residual.device, dtype=torch.float32)
     post = torch.empty((m, 4, 1), device=residual.device, dtype=torch.float32)

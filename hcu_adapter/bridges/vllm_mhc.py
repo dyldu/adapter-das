@@ -120,7 +120,7 @@ def _default_mega_provider():
         return None
 
     # Compatible DeepGEMM builds enable Mega mHC globally by default (both
-    # Prefill and Decode); small-row batches (<= 64) still take the verified
+    # Prefill and Decode); small-row batches (< 64) still take the verified
     # split boundary fast-path in HcuMHCPreDelayedOp.forward_hip.
     return provider, False
 
@@ -322,7 +322,7 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *,
     torch = import_module('torch')
     runtime = backend.MhcAiterRuntime(provider, kernels, ir.ops.rms_norm,
         torch.ops.vllm.mhc_pre_mix_triton, torch.ops.vllm.hc_collapse_triton, split_k)
-    from hcu_adapter.kernels.mhc_boundary_triton import supported as boundary_supported
+    from hcu_adapter.kernels.mhc_boundary_triton import MEGA_MIN_ROWS, supported as boundary_supported
 
     def execute(function, *args):
         _check_dispatch_provider(provider)
@@ -482,7 +482,7 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *,
             if (x is None and norm_weight is not None and split_k == 'auto'
                     and provider.project is not None
                     and provider.tilelang_enabled and provider.tilelang_pre is not None
-                    and 0 < residual.shape[0] <= 64
+                    and 0 < residual.shape[0] < MEGA_MIN_ROWS
                     and boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
                         sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
                         hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
@@ -496,19 +496,16 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *,
                         sublayer_out, post_layer_mix, comb_res_mix, sinkhorn_repeat)
                     and (norm_weight is None
                          or self._norm_supported(residual, norm_weight, norm_eps))):
-                # The existing split boundary preserves native Torch BF16
-                # storage and folds collapse into its partial kernel. Mega
-                # computes a mandatory normalized y that this seam discards,
-                # then launches collapse again. Prefer the verified boundary
-                # in the runtime's generic small-row split range; larger or
-                # unsupported calls retain Mega (plus runtime._norm when normed).
+                # Without a norm weight, the small boundary must keep its
+                # unnormalized BF16 collapse. At 64 rows Mega takes priority
+                # for both normalized and unnormalized full shifted seams.
                 if (norm_weight is None and split_k == 'auto'
                         and provider.project is not None
                         and provider.tilelang_enabled and provider.tilelang_pre is not None
                         and boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
                             sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
                             hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
-                        and 0 < residual.shape[0] <= 64):
+                        and 0 < residual.shape[0] < MEGA_MIN_ROWS):
                     _check_dispatch_provider(mega_provider)
                     return _call_boundary()
                 out = torch.ops.vllm.hcu_adapter_mhc_mega_seam(
@@ -527,7 +524,7 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *,
                             sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
                             hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
                          if norm_weight is None else
-                         (0 < residual.shape[0] <= 64
+                         (0 < residual.shape[0] <= MEGA_MIN_ROWS
                           and boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
                               sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
                               hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
